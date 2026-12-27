@@ -2,6 +2,7 @@
 
 #include "cube/model.hpp"
 #include <span>
+#include <optional>
 
 namespace cube {
 
@@ -28,5 +29,9 @@ struct MccParams {
 [[nodiscard]] double compute_mcc(std::span<const Move> moves,
                                  const MccParams& params = {},
                                  bool ignore_pre_auf = false) noexcept;
+
+// Longest single-hand run in the MCC neutral-grip simulation.
+// No value if the sequence needs a simulation restart.
+[[nodiscard]] std::optional<int> neutral_grip_run(std::span<const Move>, const MccParams&);
 
 } // namespace cube

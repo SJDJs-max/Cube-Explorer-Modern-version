@@ -164,6 +164,7 @@ using PatternSolutionCallback = std::function<void(const PatternSolution&)>;
 using PatternProgressCallback = std::function<void(const PatternProgress&)>;
 
 // Logical face whose turns form the modulo-U goal orbit of a request.
+[[nodiscard]] PatternState pattern_start(const PatternRequest&);
 [[nodiscard]] Face modulo_face(const PatternRequest&) noexcept;
 [[nodiscard]] PatternReport enumerate_pattern(const PatternRequest&,
     PatternSolutionCallback on_solution = {}, PatternProgressCallback on_progress = {});

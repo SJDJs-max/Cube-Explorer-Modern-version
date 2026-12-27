@@ -102,13 +102,6 @@ std::vector<PatternState> make_goals(const PatternRequest& r) {
     return goals;
 }
 
-PatternState initial_state(const PatternRequest& r) {
-    if (r.direction == PatternDirection::Solve) return r.pattern;
-    auto start = pattern_from_cube(CubeState{}, true);
-    start.frame = r.pattern.frame;
-    return start;
-}
-
 int goal_index(const PatternState& state, const std::vector<PatternState>& goals,
                bool require_d_on_d = false, Face target_d = Face::D) {
     if (require_d_on_d && logical_face(state.frame, Face::D) != target_d) return -1;
@@ -735,7 +728,20 @@ struct StickerBound final : Bound {
 };
 
 std::mutex cache_mutex;
-std::unordered_map<std::string, std::shared_ptr<const Bound>> bound_cache;
+struct CachedBound {
+    std::shared_ptr<const Bound> bound;
+    std::uint64_t last_use;
+};
+std::unordered_map<std::string, CachedBound> bound_cache;
+std::uint64_t cache_clock = 0;
+
+// Called with cache_mutex held. Eviction never invalidates an active search.
+std::shared_ptr<const Bound> cached_bound(const std::string& key) {
+    auto it = bound_cache.find(key);
+    if (it == bound_cache.end()) return {};
+    it->second.last_use = ++cache_clock;
+    return it->second.bound;
+}
 std::size_t cache_entries = 0;
 
 void append_number(std::string& key, std::uint32_t n) {
@@ -979,10 +985,8 @@ std::vector<std::shared_ptr<const Bound>> make_bounds(const PatternRequest& r,
     {
         std::lock_guard lock(cache_mutex);
         for (std::size_t i = 0; i < jobs.size(); ++i) {
-            if (auto found = bound_cache.find(jobs[i].key); found != bound_cache.end())
-                jobs[i].ready = found->second;
-            else
-                misses.push_back(i);
+            jobs[i].ready = cached_bound(jobs[i].key);
+            if (!jobs[i].ready) misses.push_back(i);
         }
     }
     if (!misses.empty()) {
@@ -1028,13 +1032,20 @@ std::vector<std::shared_ptr<const Bound>> make_bounds(const PatternRequest& r,
         const std::size_t budget = pattern_cache_budget_bytes();
         for (auto idx : misses) {
             if (!jobs[idx].ready) continue;
-            if (auto found = bound_cache.find(jobs[idx].key); found != bound_cache.end()) {
-                jobs[idx].ready = found->second;
+            if (auto found = cached_bound(jobs[idx].key)) {
+                jobs[idx].ready = std::move(found);
                 continue;
             }
-            if (cache_entries + jobs[idx].ready->distance.size() > budget) { bound_cache.clear(); cache_entries = 0; }
-            cache_entries += jobs[idx].ready->distance.size();
-            bound_cache.emplace(jobs[idx].key, jobs[idx].ready);
+            const auto bytes = jobs[idx].ready->distance.size();
+            if (bytes > budget) continue;
+            while (cache_entries > budget - bytes && !bound_cache.empty()) {
+                auto oldest = std::min_element(bound_cache.begin(), bound_cache.end(),
+                    [](const auto& a, const auto& b) { return a.second.last_use < b.second.last_use; });
+                cache_entries -= oldest->second.bound->distance.size();
+                bound_cache.erase(oldest);
+            }
+            bound_cache.emplace(jobs[idx].key, CachedBound{jobs[idx].ready, ++cache_clock});
+            cache_entries += bytes;
         }
     }
     bounds.reserve(jobs.size());
@@ -1347,11 +1358,30 @@ struct Search {
     struct DeadEntry {
         std::uint64_t hash = 0;
         std::array<std::uint8_t, 64> key{};
-        bool occupied = false;
     };
     static_assert(kMemoKeyBytes <= std::tuple_size_v<decltype(DeadEntry::key)>,
                   "Dead-end memo key no longer fits; enlarge DeadEntry::key or disable memoization for the new fields.");
-    std::vector<DeadEntry> dead_ends;
+    // A zero tag denotes an unwritten slot. Only tags need initialization.
+    // Collisions always compare all 64 key bytes before pruning.
+    struct DeadTable {
+        using Key = decltype(DeadEntry::key);
+        std::unique_ptr<Key[]> keys;
+        std::vector<std::uint32_t> tags;
+        void resize(std::size_t size) {
+            keys = std::make_unique_for_overwrite<Key[]>(size);
+            tags.resize(size);
+        }
+        static std::uint32_t tag(std::uint64_t hash) { return static_cast<std::uint32_t>(hash >> 32) | 1u; }
+        bool contains(const DeadEntry& entry) const {
+            const auto i = entry.hash & (tags.size() - 1);
+            return tags[i] == tag(entry.hash) && keys[i] == entry.key;
+        }
+        void insert(const DeadEntry& entry) {
+            const auto i = entry.hash & (tags.size() - 1);
+            keys[i] = entry.key;
+            tags[i] = tag(entry.hash);
+        }
+    } dead_ends;
     bool quotient_rotations = false;
     std::vector<MoveTransform> canonical_effects;
     bool prove_minimum = false;
@@ -1369,7 +1399,8 @@ struct Search {
           target_d_(logical_face(r.pattern.frame, Face::D)), modulo_face_(modulo_face(r)) {
         for (std::uint8_t s = 0; s < 18; ++s)
             if (r.max_symbol_uses[s] >= 0) constrained_symbols.push_back(s);
-        can_memoize = r.memoize_dead_ends && constrained_symbols.size() <= kMemoMaxConstrainedSymbols;
+        can_memoize = r.memoize_dead_ends && constrained_symbols.size() <= kMemoMaxConstrainedSymbols &&
+            r.max_rotations <= 254 && std::ranges::all_of(r.max_symbol_uses, [](int n) { return n <= 255; });
         if (can_memoize) dead_ends.resize(1u << 18);
     }
 
@@ -1397,7 +1428,7 @@ struct Search {
     }
 
     DeadEntry dead_key(const PatternState& state, int remaining, bool root) const {
-        DeadEntry entry; entry.occupied = true;
+        DeadEntry entry;
         std::size_t pos = 0;
         for (auto a : {std::span<const std::int8_t>(state.cp), std::span<const std::int8_t>(state.co),
             std::span<const std::int8_t>(state.ep), std::span<const std::int8_t>(state.eo), std::span<const std::int8_t>(state.center_ori)})
@@ -1615,15 +1646,14 @@ struct Search {
         if (goal_index(state, goals) >= 0) return remaining == 0;
         if (remaining == 0 || lower_bound(state, remaining) > remaining) return false;
         const auto key = dead_key(state, remaining, false);
-        const auto& slot = dead_ends[key.hash & (dead_ends.size() - 1)];
-        if (slot.occupied && slot.hash == key.hash && slot.key == key.key) return false;
+        if (dead_ends.contains(key)) return false;
         for (const auto& effect : canonical_effects)
             if (canonical_completion_exists(apply_effect(state, effect), remaining - 1)) return true;
         // The mechanical free-rotation proof makes this an exact existence
         // search, rather than an optimistic heuristic. A failed complete probe
         // is a failed concrete subtree. Positive probes never emit or collapse
         // formulas; the original notation search still enumerates them.
-        dead_ends[key.hash & (dead_ends.size() - 1)] = key;
+        dead_ends.insert(key);
         return false;
     }
 
@@ -1665,7 +1695,7 @@ struct Search {
         std::vector<bool> used(size);
         std::vector<Move> candidate; candidate.reserve(size);
         std::uint64_t probes = 0;
-        const auto start = initial_state(request);
+        const auto start = pattern_start(request);
         auto first = [&](auto&& self, const PatternState& state, int paid,
                 std::size_t rotation_begin, std::uint8_t rotation_frame) -> bool {
             if ((++probes & 1023) == 0) check_control();
@@ -1747,12 +1777,11 @@ struct Search {
         const int remaining = bound - turns;
         if (turns >= bound) return false;
         if (turns == 0 && root_lower_bound(state, remaining) > remaining) return false;
-        const bool use_dead = !dead_ends.empty() && remaining >= 2;
+        const bool use_dead = can_memoize && remaining >= 2;
         DeadEntry key;
         if (use_dead) {
             key = dead_key(state, remaining, turns == 0);
-            const auto& slot = dead_ends[key.hash & (dead_ends.size() - 1)];
-            if (slot.occupied && slot.hash == key.hash && slot.key == key.key) return false;
+            if (dead_ends.contains(key)) return false;
         }
         if (quotient_rotations && turns > 0 && !canonical_completion_exists(state, remaining)) return false;
         const int next_rem = remaining - 1;
@@ -1796,7 +1825,7 @@ struct Search {
         // may lead to the same state and must retain their different results.
         // Aborted subtrees never reach this line. Hash collisions are checked
         // against the complete state/context key before any pruning occurs.
-        if (!has_completion && use_dead) dead_ends[key.hash & (dead_ends.size() - 1)] = key;
+        if (!has_completion && use_dead) dead_ends.insert(key);
         return has_completion;
     }
 
@@ -1930,15 +1959,17 @@ struct Search {
                 ++next_flush;
             }
         };
+        std::atomic<Clock::duration::rep> last_tick{control.last_progress.time_since_epoch().count()};
         auto maybe_progress = [&]() {
             if (!control.progress) return;
             const auto now = Clock::now();
-            if (now - control.last_progress < std::chrono::milliseconds(200)) return;
+            if (now.time_since_epoch() - Clock::duration(last_tick.load(std::memory_order_relaxed)) < std::chrono::milliseconds(200)) return;
             std::unique_lock lock(flush_mutex, std::try_to_lock);
             if (!lock.owns_lock()) return;
             const auto now2 = Clock::now();
             if (now2 - control.last_progress >= std::chrono::milliseconds(200)) {
                 control.last_progress = now2;
+                last_tick.store(now2.time_since_epoch().count(), std::memory_order_relaxed);
                 control.progress({global_nodes.load(std::memory_order_relaxed), depth, report.results,
                     std::chrono::duration_cast<std::chrono::milliseconds>(now2 - control.start), false, false});
             }
@@ -2108,6 +2139,13 @@ struct VerificationGeometry {
 };
 } // namespace
 
+PatternState pattern_start(const PatternRequest& r) {
+    if (r.direction == PatternDirection::Solve) return r.pattern;
+    auto start = pattern_from_cube(CubeState{}, true);
+    start.frame = r.pattern.frame;
+    return start;
+}
+
 Face modulo_face(const PatternRequest& request) noexcept {
     if (request.modulo_u_face >= 0 && request.modulo_u_face < 6) return static_cast<Face>(request.modulo_u_face);
     if (request.pattern.frame >= 24) return Face::U;
@@ -2162,7 +2200,7 @@ Validation verify_pattern_solution(const PatternRequest& request, const PatternS
         if (request.reject_alternating_triples && violates_alternating_triple(prefix, m))
             return {false, "Result contains a forbidden alternating triple."};
     }
-    const auto start = initial_state(request);
+    const auto start = pattern_start(request);
     const auto goals = make_goals(request);
     const Face target_d = logical_face(request.pattern.frame, Face::D);
     static const VerificationGeometry independent;
@@ -2209,7 +2247,7 @@ PatternReport enumerate_pattern(const PatternRequest& request, PatternSolutionCa
             }
         for (auto m : request.allowed_moves) (void)move_index(m);
         const auto goals = make_goals(request);
-        const auto start = initial_state(request);
+        const auto start = pattern_start(request);
         Search search{request, report, control, goals};
         search.callback = std::move(on_solution);
         std::vector<Move> effective_allowed;

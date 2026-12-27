@@ -72,6 +72,8 @@ int main() {
             expect_eq(compute_mcc(moves, custom, false), c.custom_mcc, std::string("custom:") + c.alg);
         }
 
+        expect_eq(neutral_grip_run(parse_moves("R"), {}).value(), 1, "one right turn");
+        expect_eq(neutral_grip_run(parse_moves("R R R"), {}).has_value(), 0, "neutral grip fails");
         // Pre-AUF stripping parity (only drops leading U or D/d + U, never trailing U).
         expect_eq(compute_mcc(parse_moves("U R U' R'"), MccParams{}, false), 3.6, "with pre-AUF");
         expect_eq(compute_mcc(parse_moves("U R U' R'"), MccParams{}, true), 2.6, "without pre-AUF");

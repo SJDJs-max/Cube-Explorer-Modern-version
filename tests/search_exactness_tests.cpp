@@ -8,6 +8,7 @@
 #include "cube/pattern.hpp"
 #include "cube/runtime_config.hpp"
 #include <iostream>
+#include <fstream>
 #include <random>
 #include <set>
 #include <stdexcept>
@@ -16,6 +17,7 @@
 
 using namespace cube;
 namespace {
+std::ofstream trace;
 std::size_t checks = 0;
 void require(bool value, const std::string& message) {
     ++checks;
@@ -31,6 +33,7 @@ struct Variant {
 };
 
 std::set<std::string> enumerate_set(PatternRequest request, const Variant& variant) {
+    if (trace.is_open()) trace << "variant " << variant.name << '\n';
     request.memoize_dead_ends = variant.memo;
     request.quotient_free_rotations = variant.quotient;
     request.heuristic = variant.heuristic;
@@ -40,7 +43,10 @@ std::set<std::string> enumerate_set(PatternRequest request, const Variant& varia
     std::set<std::string> out;
     for (const auto& solution : report.solutions) {
         require(solution.verified, std::string(variant.name) + ": unverified result");
-        out.insert(format_moves(solution.moves));
+        const auto text = format_moves(solution.moves);
+        if (trace.is_open()) trace << text << '|' << solution.turn_cost << '|' << solution.rotations << '|'
+                                   << solution.residual_u << '|' << solution.optimality_proven << '\n';
+        out.insert(text);
     }
     require(out.size() == report.solutions.size(), std::string(variant.name) + ": duplicate formula emitted");
     return out;
@@ -62,7 +68,8 @@ PatternRequest base(const std::string& setup, const std::string& moves, int extr
 }
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2) { trace.open(argv[1]); require(trace.good(), "Cannot open comparison file"); }
     const std::string ru = "R R2 R' U U2 U'";
     std::vector<Case> cases;
     cases.push_back({"RU+xy sexy", base("R U R' U'", ru + " x x2 x' y y2 y'", 0, false)});
@@ -125,6 +132,19 @@ int main() {
                 }
             }
     }
+
+    for (bool generate : {false, true})
+        for (bool modulo : {false, true})
+            for (auto pre : {PatternPreRotation::YOnly, PatternPreRotation::All24}) {
+                auto r = base("R U R' U' R", ru, 0, modulo);
+                r.direction = generate ? PatternDirection::Generate : PatternDirection::Solve;
+                r.require_d_on_d = true;
+                r.pre_rotation = pre;
+                r.max_rotations = 2;
+                r.max_symbol_uses[move_names.find('R')] = 3;
+                r.pattern.center_ori[static_cast<int>(Face::R)] = 1;
+                cases.push_back({"pre-rotation with partial centers", r});
+            }
 
     const std::vector<Variant> variants = {
         {"reference (no memo, no quotient)", false, false, PatternHeuristic::Standard, PerformanceProfile::Quiet},

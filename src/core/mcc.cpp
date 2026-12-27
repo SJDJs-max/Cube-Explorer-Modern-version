@@ -56,7 +56,8 @@ struct MoveTok {
     bool operator==(const MoveTok& o) const noexcept { return raw_sym == o.raw_sym && power == o.power; }
 };
 
-TestResult run_test(std::span<const MoveTok> seq, int l_grip, int r_grip, double speed, const MccParams& p) noexcept {
+template<bool TrackHands = false>
+TestResult run_test(std::span<const MoveTok> seq, int l_grip, int r_grip, double speed, const MccParams& p, int* longest = nullptr) noexcept {
     Finger lThumb{-1.0, FingerLoc::Home};
     Finger lIndex{-1.0, FingerLoc::Home};
     Finger lMiddle{-1.0, FingerLoc::Home};
@@ -92,8 +93,14 @@ TestResult run_test(std::span<const MoveTok> seq, int l_grip, int r_grip, double
                 std::max({rThumb.time, rIndex.time, rMiddle.time, rRing.time})};
     };
 
+    int previous_hand = 0, run = 0;
+    const auto hand_state = [](int wrist, const Finger& a, const Finger& b, const Finger& c, const Finger& d) {
+        return std::pair{wrist, std::array{a.time, b.time, c.time, d.time}};
+    };
     const int n = static_cast<int>(seq.size());
     for (int j = 0; j < n; ++j) {
+        const auto left = hand_state(lWrist, lThumb, lIndex, lMiddle, lRing);
+        const auto right = hand_state(rWrist, rThumb, rIndex, rMiddle, rRing);
         const MoveTok move = seq[j];
         const MoveTok prev = j == 0 ? MoveTok{' ', ' ', 0} : seq[j - 1];
         if (has_prev_speed) {
@@ -686,6 +693,14 @@ TestResult run_test(std::span<const MoveTok> seq, int l_grip, int r_grip, double
             return fail(j, lWrist, rWrist);
         }
 
+        if constexpr (TrackHands) {
+            const bool l = left != hand_state(lWrist, lThumb, lIndex, lMiddle, lRing);
+            const bool r = right != hand_state(rWrist, rThumb, rIndex, rMiddle, rRing);
+            const int hand = int(l) - int(r);
+            run = !hand ? 0 : hand == previous_hand ? run + 1 : 1;
+            previous_hand = hand;
+            *longest = std::max(*longest, run);
+        }
         if (has_first_move_speed) {
             speed = std::max(first_move_speed, speed) + 0.5;
             has_prev_speed = false;
@@ -723,15 +738,26 @@ TestResult run_test(std::span<const MoveTok> seq, int l_grip, int r_grip, double
     return {-1, speed, l_grip, r_grip, -1.0, -1.0};
 }
 
-} // namespace
-
-double compute_mcc(std::span<const Move> moves, const MccParams& params, bool ignore_pre_auf) noexcept {
+std::vector<MoveTok> tokens(std::span<const Move> moves) {
     std::vector<MoveTok> seq;
     seq.reserve(moves.size());
     for (auto m : moves) {
         const char up = static_cast<char>(std::toupper(static_cast<unsigned char>(m.symbol)));
         seq.push_back({m.symbol, up, m.power});
     }
+    return seq;
+}
+} // namespace
+
+std::optional<int> neutral_grip_run(std::span<const Move> moves, const MccParams& params) {
+    int longest = 0;
+    const auto result = run_test<true>(tokens(moves), 0, 0, 0, params, &longest);
+    if (result.stop_index >= 0) return std::nullopt;
+    return longest;
+}
+
+double compute_mcc(std::span<const Move> moves, const MccParams& params, bool ignore_pre_auf) noexcept {
+    auto seq = tokens(moves);
     if (ignore_pre_auf && !seq.empty()) {
         if (seq[0].raw_sym == 'U') {
             seq.erase(seq.begin());
