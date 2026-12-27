@@ -1,4 +1,4 @@
-add_executable(CubeExplorerModern WIN32 main.cpp cube_canvas.cpp app_theme.cpp editor_state.cpp formula_window.cpp original_editor_view.cpp)
+add_executable(CubeExplorerModern WIN32 main.cpp cube_canvas.cpp app_theme.cpp editor_state.cpp formula_window.cpp original_editor_view.cpp pattern_editor_dialog.cpp)
 target_link_libraries(CubeExplorerModern PRIVATE cube_core Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Concurrent Qt6::PrintSupport)
 target_compile_definitions(CubeExplorerModern PRIVATE QT_NO_KEYWORDS CUBE_GUI_VERSION="${PROJECT_VERSION}")
 qt_add_resources(CubeExplorerModern "app_icon"

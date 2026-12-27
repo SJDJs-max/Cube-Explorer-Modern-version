@@ -3,8 +3,10 @@
 #include "ui_icons.hpp"
 #include <QClipboard>
 #include <QMenu>
+#include <QPainter>
 #include <QRegularExpression>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QTextBlock>
 #include <QToolTip>
 #include <algorithm>
@@ -70,7 +72,34 @@ FormulaWindow::FormulaWindow(PatternState input, bool generate, std::function<vo
     output_->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(output_, &QWidget::customContextMenuRequested, this, [this](const QPoint &pos) {
         std::unique_ptr<QMenu> menu(output_->createStandardContextMenu());
-        for (auto *act : menu->actions()) {
+        auto *copyAll = new QAction(trUi("复制全部公式（%1 条）", "Copy All Formulas (%1)").arg(results_.size()), menu.get());
+        copyAll->setObjectName("formulaCopyAll");
+        copyAll->setEnabled(!results_.empty());
+        connect(copyAll, &QAction::triggered, this, [this] { copyAllFormulas(); });
+        const auto existing = menu->actions();
+        QAction *before = existing.isEmpty() ? nullptr : existing.front();
+        // Actions for the single result line under the cursor, if any.
+        if (const int index = resultIndexAt(pos); index >= 0) {
+            const auto formula = formatDisplayMoves(results_[static_cast<std::size_t>(index)].moves, true);
+            auto *copyOne = new QAction(trUi("复制此公式", "Copy This Formula"), menu.get());
+            copyOne->setObjectName("formulaCopyOne");
+            connect(copyOne, &QAction::triggered, this, [this, formula] {
+                if (auto *cb = QGuiApplication::clipboard())
+                    cb->setText(formula);
+                const QString msg = trUi("✓ 已复制到剪贴板", "✓ Copied to clipboard");
+                showCopyToast(msg);
+                setStatus(formula.isEmpty() ? msg : msg + "：" + formula);
+            });
+            auto *addOne = new QAction(trUi("仅添加此条到主窗口", "Add Only This to Main Window"), menu.get());
+            addOne->setObjectName("formulaAddOne");
+            addOne->setEnabled(static_cast<bool>(sink_));
+            connect(addOne, &QAction::triggered, this, [this, index] { addSingleResult(index); });
+            menu->insertAction(before, copyOne);
+            menu->insertAction(before, addOne);
+        }
+        menu->insertAction(before, copyAll);
+        menu->insertSeparator(before);
+        for (auto *act : existing) {
             const QString t = act->text();
             if (t.contains("复制") || t.contains("Copy")) {
                 connect(act, &QAction::triggered, this, [this] {
@@ -83,6 +112,7 @@ FormulaWindow::FormulaWindow(PatternState input, bool generate, std::function<vo
         menu->exec(output_->mapToGlobal(pos));
     });
     output_->viewport()->installEventFilter(this);
+    output_->viewport()->setMouseTracking(true);
     QFont font;
     font.setFamilies({"Consolas", "Microsoft YaHei UI", "Microsoft YaHei"});
     font.setPixelSize(15);
@@ -166,7 +196,13 @@ FormulaWindow::FormulaWindow(PatternState input, bool generate, std::function<vo
     foldRow->setContentsMargins(0, 0, 0, 0);
     foldRow->setSpacing(6);
     foldRow->addWidget(fold_, 0, Qt::AlignLeft);
-    foldRow->addStretch();
+    // Always-visible one-line search status (depth, nodes, time, results).
+    statusLabel_ = new QLabel;
+    statusLabel_->setObjectName("formulaStatus");
+    statusLabel_->setMinimumWidth(40);
+    statusLabel_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    statusLabel_->setTextInteractionFlags(Qt::NoTextInteraction);
+    foldRow->addWidget(statusLabel_, 1);
     foldRow->addWidget(mccSortLabel_);
     foldRow->addWidget(mccSort_);
     outer->addLayout(foldRow);
@@ -630,14 +666,22 @@ QString FormulaWindow::formatResultLine(const ResultData &data) const {
 }
 
 void FormulaWindow::rebuildOutput() {
+    auto *vbar = output_->verticalScrollBar();
+    auto *hbar = output_->horizontalScrollBar();
+    const int prevV = vbar ? vbar->value() : 0;
+    const int prevH = hbar ? hbar->value() : 0;
+    const bool wasAtBottom = vbar && vbar->maximum() > 0 && prevV >= vbar->maximum() - 4;
+
     QStringList lines;
     if (!preambleText_.isEmpty())
         lines << preambleText_ << "";
     const auto order = displayOrder();
     const int mode = mccSort_ ? mccSort_->currentIndex() : 0;
+    const bool capDuringSearch = busy_ && mode != 0 && order.size() > 1000;
+    const std::size_t limit = capDuringSearch ? 1000 : order.size();
     int lastDepth = -1;
-    for (std::size_t idx : order) {
-        const auto &r = results_[idx];
+    for (std::size_t k = 0; k < limit; ++k) {
+        const auto &r = results_[order[k]];
         if (mode == 1 && r.turns != lastDepth) {
             if (lastDepth >= 0)
                 lines << "";
@@ -646,9 +690,21 @@ void FormulaWindow::rebuildOutput() {
         }
         lines << formatResultLine(r);
     }
+    if (capDuringSearch) {
+        lines << ""
+              << trUi("… 实时显示排序前 1000 条（共 %1 条），停止或完成后显示全部 …",
+                      "… Showing top 1000 of %1 sorted results while searching …")
+                     .arg(order.size());
+    }
     if (!epilogueText_.isEmpty())
         lines << "" << epilogueText_;
+    hoveredBlock_ = -1;
+    output_->setExtraSelections({});
     output_->setPlainText(lines.join('\n'));
+    if (vbar)
+        vbar->setValue((mode == 0 && wasAtBottom) ? vbar->maximum() : std::min(prevV, vbar->maximum()));
+    if (hbar)
+        hbar->setValue(std::min(prevH, hbar->maximum()));
 }
 
 void FormulaWindow::showCopyToast(const QString &text) {
@@ -809,6 +865,7 @@ void FormulaWindow::retranslateUi() {
     heuristic_->setItemText(1, trUi("强化底层剪枝", "Strong Bottom Pruning"));
     heuristic_->setItemText(2, trUi("无剪枝（研究对照）", "No Pruning (Reference)"));
     modU_->setText(trUi("模 U：仅差 U / U' / U2 即完成", "Mod-U: Allow final U / U' / U2"));
+    updateModuloFaceHint();
     symmetry_->setText(trUi("U 对称时省去冗余首步", "Prune U-symmetric first moves"));
     dedup_->setText(trUi("合并可交换动作的重复公式", "Deduplicate commuting moves"));
     triples_->setText(trUi("禁止 R r R 类交替三连", "Reject R r R alternating triples"));
@@ -861,9 +918,12 @@ void FormulaWindow::appendResult(ResultData data) {
     results_.push_back(std::move(data));
     if (!mccSort_ || mccSort_->currentIndex() == 0) {
         output_->appendPlainText(formatResultLine(results_.back()));
-    } else if (results_.size() <= 1000) {
+    } else {
         const auto now = std::chrono::steady_clock::now();
-        if (results_.size() == 1 || now - lastLiveSort_ >= std::chrono::milliseconds(400)) {
+        const auto interval = results_.size() <= 1000   ? std::chrono::milliseconds(400)
+                            : results_.size() <= 5000 ? std::chrono::milliseconds(800)
+                                                      : std::chrono::milliseconds(1500);
+        if (results_.size() == 1 || now - lastLiveSort_ >= interval) {
             lastLiveSort_ = now;
             rebuildOutput();
         }
@@ -876,13 +936,18 @@ void FormulaWindow::clearResults() {
     if (busy_)
         return;
     results_.clear();
+    hoveredBlock_ = -1;
+    output_->setExtraSelections({});
     output_->clear();
     statusText_.clear();
     statisticsText_.clear();
+    progressDepth_ = -1;
+    progressSeconds_ = 0.0;
     preambleText_.clear();
     epilogueText_.clear();
     lastReport_.reset();
     output_->setToolTip({});
+    updateStatusLine();
     add_->setEnabled(true);
 }
 
@@ -895,10 +960,18 @@ void FormulaWindow::addResults() {
         sink_(results_[idx]);
 }
 
+void FormulaWindow::addSingleResult(int index) {
+    if (!sink_ || index < 0 || index >= static_cast<int>(results_.size()))
+        return;
+    sink_(results_[static_cast<std::size_t>(index)]);
+    showCopyToast(trUi("✓ 已添加到主窗口", "✓ Added to main window"));
+}
+
 void FormulaWindow::smokeConfigure(PatternState input, int maximum) {
     if (busy_)
         return;
     input_ = std::move(input);
+    updateModuloFaceHint();
     maximum_->setValue(maximum);
     minimum_->setValue(0);
     heuristic_->setCurrentIndex(0);
@@ -918,21 +991,113 @@ void FormulaWindow::setStatus(QString message) {
     updateStatusLine();
 }
 
-void FormulaWindow::updateStatusLine() {
-    QString header = statusText_;
-    header.replace('\n', ' ');
-    if (!statisticsText_.isEmpty())
-        header += " · " + statisticsText_;
-    header += QString(" · 已验证 %1 条").arg(results_.size());
-    if (!results_.empty()) {
-        double bestMcc = std::numeric_limits<double>::infinity();
-        for (const auto &r : results_)
-            if (r.mcc >= 0.0 && r.mcc < bestMcc)
-                bestMcc = r.mcc;
-        if (std::isfinite(bestMcc))
-            header += QString(" · 最佳 MCC %1").arg(bestMcc, 0, 'f', 1);
+namespace {
+QString trimmedStatus(QString text, bool firstLineOnly) {
+    if (firstLineOnly)
+        text = text.section('\n', 0, 0);
+    text.replace('\n', ' ');
+    text = text.trimmed();
+    while (text.endsWith(QChar(0x3002)) || text.endsWith('.') || text.endsWith(' '))
+        text.chop(1);
+    return text;
+}
+} // namespace
+
+QString FormulaWindow::statusLineText() const {
+    // Compact: state · N results · depth · elapsed · best MCC.
+    QStringList parts;
+    if (const auto state = trimmedStatus(statusText_, true); !state.isEmpty())
+        parts << state;
+    parts << trUi("%1 条", "%1 found").arg(results_.size());
+    if (progressDepth_ >= 0) {
+        parts << trUi("深度 %1", "depth %1").arg(progressDepth_);
+        parts << trUi("%1 秒", "%1 s").arg(progressSeconds_, 0, 'f', 1);
     }
-    output_->setToolTip(header);
+    double bestMcc = std::numeric_limits<double>::infinity();
+    for (const auto &r : results_)
+        if (r.mcc >= 0.0 && r.mcc < bestMcc)
+            bestMcc = r.mcc;
+    if (std::isfinite(bestMcc))
+        parts << trUi("最佳 MCC %1", "best MCC %1").arg(bestMcc, 0, 'f', 1);
+    return parts.join(" · ");
+}
+
+QString FormulaWindow::statusLineFullText() const {
+    QString header = trimmedStatus(statusText_, false);
+    if (!statisticsText_.isEmpty())
+        header += (header.isEmpty() ? "" : " · ") + statisticsText_;
+    header += (header.isEmpty() ? "" : " · ") + trUi("已验证 %1 条", "%1 verified").arg(results_.size());
+    double bestMcc = std::numeric_limits<double>::infinity();
+    for (const auto &r : results_)
+        if (r.mcc >= 0.0 && r.mcc < bestMcc)
+            bestMcc = r.mcc;
+    if (std::isfinite(bestMcc))
+        header += trUi(" · 最佳 MCC %1", " · best MCC %1").arg(bestMcc, 0, 'f', 1);
+    return header;
+}
+
+void FormulaWindow::updateStatusLine() {
+    const auto full = statusLineFullText();
+    output_->setToolTip(full);
+    if (statusLabel_) {
+        const bool idle = statusText_.isEmpty() && statisticsText_.isEmpty() && results_.empty();
+        const auto shown = idle ? QString{} : statusLineText();
+        statusLabel_->setToolTip(idle ? QString{} : full);
+        statusLabel_->setText(statusLabel_->fontMetrics().elidedText(shown, Qt::ElideRight,
+                                                                    std::max(0, statusLabel_->width() - 4)));
+    }
+}
+
+void FormulaWindow::copyAllFormulas() {
+    QStringList lines;
+    for (std::size_t idx : displayOrder())
+        lines << qstr(format_moves(results_[idx].moves));
+    if (auto *cb = QGuiApplication::clipboard())
+        cb->setText(lines.join('\n'));
+    const QString msg = trUi("✓ 已复制 %1 条公式", "✓ Copied %1 formula(s)").arg(lines.size());
+    showCopyToast(msg);
+    setStatus(msg);
+}
+
+void FormulaWindow::setFaceColors(const std::array<QColor, 7> &colors) {
+    faceColors_ = colors;
+    hasFaceColors_ = true;
+    updateModuloFaceHint();
+}
+
+// Mod-U turns the face physically on top in the input holding (opposite the
+// bottom color); show that center's color next to the option.
+void FormulaWindow::updateModuloFaceHint() {
+    if (!modU_)
+        return;
+    PatternRequest probe;
+    probe.pattern = input_;
+    const int face = static_cast<int>(modulo_face(probe));
+    const QString letter(QChar::fromLatin1(face_names[face]));
+    modU_->setToolTip(
+        trUi("结束时允许再差一次顶层转动（U / U' / U2）。顶层指输入握法下位于顶面的中心（%1 色中心，即底色的对面），"
+             "与该中心的颜色无关；换底色或转体后会自动跟随。",
+             "Accept results that need one final turn of the top layer (U / U' / U2): the center on top in the "
+             "input holding (the %1 color, opposite the bottom color), whatever its color is.")
+            .arg(letter));
+    if (!hasFaceColors_) {
+        modU_->setIcon({});
+        return;
+    }
+    const int px = qRound(13 * uiScale_);
+    QPixmap swatch(px * 2, px * 2);
+    swatch.setDevicePixelRatio(2);
+    swatch.fill(Qt::transparent);
+    {
+        QPainter painter(&swatch);
+        painter.setRenderHint(QPainter::Antialiasing);
+        const QColor color = faceColors_[face];
+        painter.setPen(QPen(color.darker(140), 1.0));
+        painter.setBrush(color);
+        painter.drawRoundedRect(QRectF(1, 1, px - 2, px - 2), 2.5, 2.5);
+    }
+    modU_->setIcon(QIcon(swatch));
+    modU_->setIconSize(QSize(px, px));
 }
 
 void FormulaWindow::appendMessage(const QString &message) {
@@ -1059,6 +1224,8 @@ void FormulaWindow::startSearch() {
     configureState(true);
     lastReport_.reset();
     statisticsText_.clear();
+    progressDepth_ = -1;
+    progressSeconds_ = 0.0;
     epilogueText_.clear();
     // Match the original accelerator/start preamble without naming a PDB that
     // this implementation does not use. A zero-turn request skips all tables.
@@ -1070,7 +1237,12 @@ void FormulaWindow::startSearch() {
     appendMessage(preambleText_);
     setStatus(generate_ ? "生成方向：正在准备搜索…" : "求解方向：正在准备搜索…");
     const auto generation = ++generation_;
-    worker_ = std::jthread([this, request, generation](std::stop_token stop) mutable {
+    const auto noResults = request.min_turns > 0 || request.max_turns >= 0
+        ? trUi("在指定步数范围内未找到符合条件的公式。", "No matching formula within the specified turn range.")
+        : generate_ ? trUi("当前限制下无法生成该图案。", "Cannot generate this pattern under the current restrictions.")
+                    : trUi("当前限制下无法求解，请检查允许的转动或预旋转设置。",
+                           "No solution under the current restrictions. Check allowed moves or pre-rotation settings.");
+    worker_ = std::jthread([this, request, generation, noResults](std::stop_token stop) mutable {
         try {
             request.cancelled = [stop] { return stop.stop_requested(); };
             const auto report = enumerate_pattern(
@@ -1103,6 +1275,8 @@ void FormulaWindow::startSearch() {
                                 rebuildOutput();
                             appendMessage(QString("正在搜索深度 %1").arg(progress.depth));
                         }
+                        progressDepth_ = progress.depth;
+                        progressSeconds_ = progress.elapsed.count() / 1000.0;
                         statisticsText_ = QString("%1 步 · %2 个节点 · %3 秒")
                                               .arg(progress.depth)
                                               .arg(progress.nodes)
@@ -1115,7 +1289,7 @@ void FormulaWindow::startSearch() {
                 });
             finish(generation,
                    (report.stop == PatternStop::Cancelled   ? "计算停止。"
-                    : report.stop == PatternStop::Exhausted ? "计算完成。"
+                    : report.exhausted() ? (report.results == 0 ? noResults : QStringLiteral("计算完成。"))
                                                             : stopText(report.stop)) +
                        (report.message.empty() ? QString{} : "\n" + friendlyError(report.message)),
                    report);
@@ -1129,11 +1303,72 @@ void FormulaWindow::startSearch() {
 
 void FormulaWindow::resizeEvent(QResizeEvent *event) {
     QDialog::resizeEvent(event);
+    if (statusLabel_)
+        QTimer::singleShot(0, this, [this] { updateStatusLine(); });
     if (!scaling_ && start_)
         setUiScale(std::clamp(std::min(width() / 610.0, height() / 740.0), .75, 2.0));
 }
 
+bool FormulaWindow::isResultLine(const QString &line) {
+    static const QRegularExpression re(R"(^(.*?)\s*\(\d+f\*?\)(?:\s*\[MCC\s+[0-9.]+\])?$)");
+    return re.match(line.trimmed()).hasMatch();
+}
+
+namespace {
+// Cursor of the text row actually under the pointer (not the nearest row
+// when pointing at the empty area below the last line).
+bool rowUnderPointer(const QPlainTextEdit *output, const QPoint &viewportPos, QTextCursor &cursor) {
+    if (viewportPos.x() < 0 || viewportPos.y() < 0)
+        return false;
+    cursor = output->cursorForPosition(viewportPos);
+    const auto rect = output->cursorRect(cursor);
+    return viewportPos.y() >= rect.top() - 2 && viewportPos.y() <= rect.bottom() + 2;
+}
+} // namespace
+
+int FormulaWindow::resultIndexAt(const QPoint &viewportPos) const {
+    QTextCursor cursor;
+    if (!output_ || !rowUnderPointer(output_, viewportPos, cursor))
+        return -1;
+    const auto line = cursor.block().text().trimmed();
+    if (!isResultLine(line))
+        return -1;
+    // Display lines are unique per result (distinct move sequences).
+    for (std::size_t i = 0; i < results_.size(); ++i)
+        if (formatResultLine(results_[i]) == line)
+            return static_cast<int>(i);
+    return -1;
+}
+
+void FormulaWindow::updateHoverLine(const QPoint &viewportPos) {
+    int block = -1;
+    QTextCursor cursor;
+    if (rowUnderPointer(output_, viewportPos, cursor) && isResultLine(cursor.block().text()))
+        block = cursor.blockNumber();
+    if (block == hoveredBlock_)
+        return;
+    hoveredBlock_ = block;
+    QList<QTextEdit::ExtraSelection> selections;
+    if (block >= 0) {
+        QTextEdit::ExtraSelection hover;
+        QColor tint = palette().color(QPalette::Highlight);
+        tint.setAlpha(40);
+        hover.format.setBackground(tint);
+        hover.format.setProperty(QTextFormat::FullWidthSelection, true);
+        hover.cursor = cursor;
+        hover.cursor.clearSelection();
+        selections << hover;
+    }
+    output_->setExtraSelections(selections);
+}
+
 bool FormulaWindow::eventFilter(QObject *watched, QEvent *event) {
+    if (output_ && watched == output_->viewport()) {
+        if (event->type() == QEvent::MouseMove)
+            updateHoverLine(static_cast<QMouseEvent *>(event)->position().toPoint());
+        else if (event->type() == QEvent::Leave)
+            updateHoverLine(QPoint(-1, -1));
+    }
     if (output_ && watched == output_->viewport() && event->type() == QEvent::MouseButtonDblClick) {
         auto *me = static_cast<QMouseEvent *>(event);
         if (me->button() == Qt::LeftButton) {
@@ -1188,6 +1423,7 @@ void FormulaWindow::setUiScale(double scale) {
     if (fold_)
         fold_->setIconSize(QSize(px(16), px(16)));
     updateButtonIcons();
+    updateModuloFaceHint();
     for (auto *box : {minimum_, maximum_, resultLimit_, maxRotations_}) {
         box->setFixedWidth(px(92));
         box->setMinimumHeight(px(27));

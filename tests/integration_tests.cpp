@@ -51,12 +51,13 @@ cube::PatternRequest small_request(std::string_view scramble, std::string_view a
 int main() {
     try {
         for (const auto initial : {"", "U", "U2", "U'", "x U", "y U2", "z U'"}) {
-            // Rotate the viewing frame after applying a logical-U state.
+            // Rotate the viewing frame first, then turn the face physically on U:
+            // modulo U is anchored to the input's physical U (opposite the bottom color).
             const std::string text = initial;
             auto state = cube::CubeState{};
             if (text.size() > 2 && (text[0]=='x' || text[0]=='y' || text[0]=='z')) {
-                state = cube::apply(state, cube::parse_moves(text.substr(2)));
                 state = cube::apply(state, cube::Move{text[0],1});
+                state = cube::apply(state, cube::parse_moves(text.substr(2)));
             } else state = cube::apply(state, cube::parse_moves(text));
             auto request = small_request("", "U U2 U' R R2 R' x x2 x' y y2 y' z z2 z'");
             request.pattern = cube::pattern_from_cube(state);

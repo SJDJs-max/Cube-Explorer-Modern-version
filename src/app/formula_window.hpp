@@ -39,8 +39,14 @@ class FormulaWindow final : public QDialog {
     QLabel *minLabel_ = nullptr, *maxLabel_ = nullptr, *resLabel_ = nullptr, *timeLabel_ = nullptr,
            *nodesLabel_ = nullptr, *heurLabel_ = nullptr, *maxRotLabel_ = nullptr;
     QString statusText_, statisticsText_;
+    // Latest search progress, for the compact status line (full text in its tooltip).
+    int progressDepth_ = -1;
+    double progressSeconds_ = 0.0;
     QString preambleText_, epilogueText_;
     QLabel *copyToast_ = nullptr;
+    QLabel *statusLabel_ = nullptr;
+    std::array<QColor, 7> faceColors_{};
+    bool hasFaceColors_ = false;
     QTimer *copyToastTimer_ = nullptr;
     std::optional<PatternReport> lastReport_;
     double uiScale_ = 1.0;
@@ -63,6 +69,11 @@ class FormulaWindow final : public QDialog {
     void configureState(bool);
     void setStatus(QString);
     void updateStatusLine();
+    void updateModuloFaceHint();
+    void copyAllFormulas();
+    static bool isResultLine(const QString &line);
+    void updateHoverLine(const QPoint &viewportPos);
+    int hoveredBlock_ = -1;
     void appendResult(ResultData);
     void appendMessage(const QString&);
     void finish(std::uint64_t, QString, std::optional<PatternReport> = std::nullopt);
@@ -110,6 +121,14 @@ class FormulaWindow final : public QDialog {
     void setMaxSymbolUses(int symbolIndex, int limit);
     void setMaxRotations(int limit);
     void setMccSortMode(int mode);
+    // Sticker palette (URFDLB + gray) used to show the free modulo-U face.
+    void setFaceColors(const std::array<QColor, 7> &colors);
+    [[nodiscard]] QString statusLineText() const;
+    // Result line under an output-viewport position: its index, or -1.
+    [[nodiscard]] int resultIndexAt(const QPoint &viewportPos) const;
+    // Sends one result to the main window (context menu "add only this").
+    void addSingleResult(int index);
+    QString statusLineFullText() const;
     void retranslateUi();
     void refreshAppearance();
     void clearResults();

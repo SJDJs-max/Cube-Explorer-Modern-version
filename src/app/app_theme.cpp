@@ -405,7 +405,11 @@ QSpinBox QLineEdit, QDoubleSpinBox QLineEdit {
 }
 QLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus { border-color: @accent; }
 QLineEdit:disabled, QTextEdit:disabled, QPlainTextEdit:disabled { color: @disabled; background: @disabledbackground; border-color: @softline; }
+/* Built-in line-edit icon buttons (clear button) size themselves; keep the generic button box model off them. */
+QLineEdit QToolButton { background: transparent; border: none; padding: 0px; margin: 0px; min-height: 0px; min-width: 0px; }
 QLineEdit#formulaInput { font-family: "Consolas", "Segoe UI", "Microsoft YaHei UI"; font-size: 14px; }
+QLineEdit[invalid="true"] { border-color: @dangerline; background: @dangerfill; }
+QLabel#formulaStatus { color: @muted; font-size: 12px; padding: 0px 4px; }
 QPlainTextEdit#formulaOutput, QPlainTextEdit#searchStatistics { font-family: "Consolas", "Microsoft YaHei UI", "Microsoft YaHei"; }
 QComboBox QAbstractItemView { background: @panel; color: @text; border: 1px solid @line; selection-background-color: @highlight; selection-color: #ffffff; }
 QAbstractItemView { background: @panel; color: @text; alternate-background-color: @alternate; border: 1px solid @line; selection-background-color: @highlight; selection-color: #ffffff; }
@@ -441,11 +445,13 @@ QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }
 QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
 QSplitter::handle { background: @softline; width: 3px; }
 QSplitter::handle:hover { background: @accent; }
-QStatusBar { background: @window; color: @muted; border-top: 1px solid @softline; }
+QStatusBar { background: @window; color: @muted; border-top: 1px solid @softline; font-size: 12px; min-height: 20px; padding: 0px 6px; }
 QStatusBar::item { border: none; }
 )");
     for (const auto &pair :
-         {std::pair{"@disabledbackground", disabledBackground}, std::pair{"@selectedline", selectedLine},
+         {std::pair{"@dangerline", QColor(dark ? "#d46a6a" : "#c9423f")},
+          std::pair{"@dangerfill", QColor(dark ? "#2a1c22" : "#fff5f5")},
+          std::pair{"@disabledbackground", disabledBackground}, std::pair{"@selectedline", selectedLine},
           std::pair{"@grouptitle", groupTitle}, std::pair{"@highlight", highlight},
           std::pair{"@softline", softLine}, std::pair{"@selected", selected},
           std::pair{"@alternate", alternate}, std::pair{"@disabled", disabled}, std::pair{"@window", window},

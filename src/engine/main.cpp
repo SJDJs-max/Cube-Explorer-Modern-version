@@ -88,8 +88,8 @@ cube::PatternState input_pattern(const QJsonObject& input) {
         const auto o=input.value("pattern").toObject();
         const QStringList fields={"cp","co","ep","eo","center_ori","frame"};
         for(auto it=o.begin();it!=o.end();++it) if(!fields.contains(it.key())) fail("Unknown pattern field: "+it.key());
-        read_array(o,"cp",p.cp,-1,7); read_array(o,"co",p.co,-1,2);
-        read_array(o,"ep",p.ep,-1,11); read_array(o,"eo",p.eo,-1,1);
+        read_array(o,"cp",p.cp,-1,7); read_array(o,"co",p.co,-1,cube::orientation_limit(3)-1);
+        read_array(o,"ep",p.ep,-1,11); read_array(o,"eo",p.eo,-1,cube::orientation_limit(2)-1);
         read_array(o,"center_ori",p.center_ori,-1,3,false);
         p.frame=static_cast<std::uint8_t>(number(o,"frame",0,0,23));
     }
@@ -330,10 +330,28 @@ class Engine {
     std::map<QString,std::shared_ptr<Job>> jobs_;
     std::shared_ptr<cube::TwoPhaseSolver> solver_;
     QString workspace_,tables_;
+    int retention_days_=7;
+    int pruned_job_files_=0;
     std::atomic<bool> closing_=false;
+    // Job ids are only addressable inside the engine session that created
+    // them, so files left by earlier sessions are records, not live state.
+    // Remove those untouched for longer than the retention period. A file
+    // still open by another live engine on this workspace is never deleted
+    // (Windows refuses), and recently written files are far younger anyway.
+    void prune_old_jobs() {
+        if(retention_days_<=0) return;
+        const auto cutoff=QDateTime::currentDateTimeUtc().addDays(-retention_days_);
+        QDir jobs(workspace_+"/jobs");
+        for(const auto& entry:jobs.entryInfoList({"*.json","*.jsonl"},QDir::Files)) {
+            if(entry.lastModified().toUTC()>=cutoff) continue;
+            if(QFile::remove(entry.absoluteFilePath())) ++pruned_job_files_;
+        }
+    }
 public:
-    Engine(QString workspace,QString tables):workspace_(QDir(workspace).absolutePath()),tables_(std::move(tables)) {
+    Engine(QString workspace,QString tables,int retentionDays=7)
+        :workspace_(QDir(workspace).absolutePath()),tables_(std::move(tables)),retention_days_(retentionDays) {
         if(!QDir().mkpath(workspace_+"/jobs")) fail("Cannot create workspace jobs directory.");
+        prune_old_jobs();
         pool_.setMaxThreadCount(std::clamp(static_cast<int>(std::thread::hardware_concurrency()),2,16));
     }
     ~Engine(){shutdown();}
@@ -532,6 +550,7 @@ public:
             {"formula_max_turns",2147483647},{"formula_unlimited_depth",-1},
             {"formula_defaults",QJsonObject{{"min_turns",0},{"max_turns",-1},{"max_results",0},{"time_limit_ms",0},{"node_limit",0}}},
             {"maximum_parallelism",16},{"workspace",workspace_},
+            {"job_retention_days",retention_days_},{"pruned_job_files",pruned_job_files_},
             {"ordinary_limits","Complete ordinary cubes, outer-face HTM, exact restoration; special constraints require formula mode."},
             {"optimal_limits","Three-axis exact IDA*, 18 outer-face HTM actions. Read optimality_proven independently of solved. Initial/excluded formulas use the requested solve/generate direction."},
             {"template_search",QJsonObject{
@@ -666,14 +685,21 @@ int main(int argc,char** argv) {
     QString tables=QCoreApplication::applicationDirPath()+"/tables/original";
     if(!QDir(tables).exists())tables=QString::fromUtf8(CUBE_PROJECT_ROOT)+"/tables/original";
     const auto arguments=application.arguments();
+    int retentionDays=7;
     for(int i=1;i<arguments.size();++i) {
         if(arguments[i]=="--workspace"&&i+1<arguments.size())workspace=arguments[++i];
         else if(arguments[i]=="--tables"&&i+1<arguments.size())tables=arguments[++i];
-        else if(arguments[i]=="--help") {std::cout<<"CubeExplorerEngine [--workspace DIRECTORY] [--tables DIRECTORY]\nUTF-8 JSON lines on stdin/stdout. Logs on stderr.\n";return 0;}
+        else if(arguments[i]=="--job-retention-days"&&i+1<arguments.size()) {
+            bool ok=false;retentionDays=arguments[++i].toInt(&ok);
+            if(!ok||retentionDays<0||retentionDays>36500){std::cerr<<"--job-retention-days expects 0..36500 (0 keeps all).\n";return 2;}
+        }
+        else if(arguments[i]=="--help") {std::cout<<"CubeExplorerEngine [--workspace DIRECTORY] [--tables DIRECTORY] [--job-retention-days N]\n"
+            "UTF-8 JSON lines on stdin/stdout. Logs on stderr.\n"
+            "Job files older than N days (default 7, 0 keeps all) are removed at startup.\n";return 0;}
         else {std::cerr<<"Unknown or incomplete command-line argument.\n";return 2;}
     }
     try {
-        Engine engine(workspace,tables);
+        Engine engine(workspace,tables,retentionDays);
         std::string line;
         while(std::getline(std::cin,line)) {
             QJsonValue id;QJsonObject response;bool stop=false;

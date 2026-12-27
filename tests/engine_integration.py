@@ -73,9 +73,24 @@ class Client:
                 self.process.kill()
             self.err.close()
 
+# Job files from earlier engine sessions are unreachable records; the engine
+# removes those older than the retention period at startup and keeps fresh ones.
+JOBS = WORK / "jobs"
+JOBS.mkdir(parents=True, exist_ok=True)
+stale_probe = JOBS / "retention-probe-stale.jsonl"
+fresh_probe = JOBS / "retention-probe-fresh.json"
+stale_probe.write_text("{}\n", encoding="utf-8")
+fresh_probe.write_text("{}", encoding="utf-8")
+old_time = time.time() - 30 * 86400
+os.utime(stale_probe, (old_time, old_time))
+
 client = Client()
 try:
     capabilities = client.call("capabilities")
+    require(capabilities["job_retention_days"] == 7 and capabilities["pruned_job_files"] >= 1,
+            f"job retention not reported: {capabilities.get('job_retention_days')}, {capabilities.get('pruned_job_files')}")
+    require(not stale_probe.exists() and fresh_probe.exists(), "startup pruning must remove only old job files")
+    fresh_probe.unlink()
     require(capabilities["version"] == "0.3.1", "engine release version mismatch")
     require(capabilities["formula_rotation_cost"] == 0, "wrong rotation cost")
     require(set(capabilities["modes"]) == {"two_phase", "optimal", "formula", "template"}, "mode capability mismatch")

@@ -28,13 +28,11 @@ PatternState apply_pattern(const PatternState& p, Move move) {
     q.frame = t.next_frame;
     for (int i = 0; i < 8; ++i) {
         q.cp[i] = p.cp[t.delta.cp[i]];
-        const int o = p.co[t.delta.cp[i]];
-        q.co[i] = static_cast<std::int8_t>(o < 0 ? -1 : (o + t.delta.co[i]) % 3);
+        q.co[i] = static_cast<std::int8_t>(advance_orientation(p.co[t.delta.cp[i]], t.delta.co[i], 3));
     }
     for (int i = 0; i < 12; ++i) {
         q.ep[i] = p.ep[t.delta.ep[i]];
-        const int o = p.eo[t.delta.ep[i]];
-        q.eo[i] = static_cast<std::int8_t>(o < 0 ? -1 : (o + t.delta.eo[i]) % 2);
+        q.eo[i] = static_cast<std::int8_t>(advance_orientation(p.eo[t.delta.ep[i]], t.delta.eo[i], 2));
     }
     for (int i = 0; i < 6; ++i)
         q.center_ori[i] = static_cast<std::int8_t>(p.center_ori[i] < 0 ? -1 : (p.center_ori[i] + t.center_delta[i]) % 4);
@@ -49,22 +47,36 @@ PatternState apply_pattern(const PatternState& p, std::span<const Move> moves) {
 
 Validation validate_pattern(const PatternState& p) {
     if (p.frame >= 24) return {false, "Pattern frame must be in 0..23."};
-    auto check = [](const auto& ids, const auto& ori, int n, int base, std::string_view label) -> Validation {
+    auto check = [](const auto& ids, const auto& ori, const auto& facelets, int base, std::string_view label) -> Validation {
+        const int n = static_cast<int>(ids.size());
         std::array<bool, 12> seen{};
+        // Cubies of each color: identified cubies plus colored markers of that color.
+        std::array<int, 6> color_uses{};
         int sum = 0; bool complete_orientation = true;
         for (int i = 0; i < n; ++i) {
-            if (ids[i] < -1 || ids[i] >= n || ori[i] < -1 || ori[i] >= base)
+            if (ids[i] < -1 || ids[i] >= n || ori[i] < -1 || ori[i] >= orientation_limit(base))
                 return {false, std::string(label) + " has an out-of-range identity or orientation."};
+            const int color = marker_color(ori[i], base);
+            if (color >= 0 && ids[i] >= 0)
+                return {false, std::string(label) + " colored orientation marker on an identified cubie."};
             if (ids[i] >= 0 && seen[ids[i]]) return {false, std::string(label) + " identity occurs more than once."};
-            if (ids[i] >= 0) seen[ids[i]] = true;
-            if (ori[i] >= 0) sum += ori[i]; else complete_orientation = false;
+            if (ids[i] >= 0) {
+                seen[ids[i]] = true;
+                for (int j = 0; j < base; ++j) ++color_uses[facelets[ids[i]][j] / 9];
+            }
+            if (color >= 0) ++color_uses[color];
+            const int implied = implied_orientation(base == 3, ori[i]);
+            if (implied >= 0) sum += implied; else complete_orientation = false;
         }
+        // Every color appears on exactly four corners and four edges.
+        for (int uses : color_uses)
+            if (uses > 4) return {false, std::string(label) + " colored orientation markers exceed the cubies of that color."};
         if (complete_orientation && sum % base != 0)
             return {false, std::string(label) + " orientations have impossible parity."};
         return {};
     };
-    if (auto v = check(p.cp, p.co, 8, 3, "Corner"); !v) return v;
-    if (auto v = check(p.ep, p.eo, 12, 2, "Edge"); !v) return v;
+    if (auto v = check(p.cp, p.co, corner_facelets, 3, "Corner"); !v) return v;
+    if (auto v = check(p.ep, p.eo, edge_facelets, 2, "Edge"); !v) return v;
     for (auto o : p.center_ori) if (o < -1 || o > 3) return {false, "Center orientation must be -1 or 0..3."};
     // If at most one identity is unknown, its identity is forced. Use that
     // completion only for the physical parity check; keep the mask unchanged.
@@ -132,6 +144,7 @@ PatternState parse_pattern_facelets(std::string_view text) {
         const char c = input[i];
         if (c == '?' || c == '.') markers.colors[i] = -1;
         else if (c == '@') markers.colors[i] = 12;
+        else if (c >= '0' && c <= '5') markers.colors[i] = static_cast<std::int8_t>(13 + (c - '0'));
         else {
             const auto index = face_names.find(normalized_color(c));
             if (index == std::string_view::npos) throw std::invalid_argument("Unknown pattern facelet symbol.");
@@ -147,6 +160,7 @@ PatternState parse_pattern_facelets(std::string_view text) {
                 const int c = markers.colors[facelets[pos][j]];
                 unknown += c < 0;
                 if (c == 12) { ++marked; marker_orientation = j; }
+                else if (c > 12) { ++marked; marker_orientation = marker_value(c - 13, j, base); }
                 ignore_ori |= c >= 6 && c < 12;
             }
             if (unknown == base) continue;
@@ -176,7 +190,9 @@ std::string format_pattern_facelets(const PatternState& p) {
     auto encode = [&](const auto& facelets, const auto& ids, const auto& ori, int base) {
         for (std::size_t pos = 0; pos < facelets.size(); ++pos) {
             if (ids[pos] < 0) {
-                if (ori[pos] >= 0) markers.colors[facelets[pos][ori[pos]]] = 12;
+                const int color = marker_color(ori[pos], base);
+                if (color >= 0) markers.colors[facelets[pos][marker_slot(ori[pos], base)]] = static_cast<std::int8_t>(13 + color);
+                else if (ori[pos] >= 0) markers.colors[facelets[pos][ori[pos]]] = 12;
             } else {
                 const int orientation = ori[pos] < 0 ? 0 : ori[pos];
                 for (int j = 0; j < base; ++j)
@@ -192,6 +208,7 @@ std::string format_pattern_facelets(const PatternState& p) {
     for (int c : markers.colors) {
         if (c < 0) text += '?';
         else if (c == 12) text += '@';
+        else if (c > 12) text += static_cast<char>('0' + (c - 13));
         else if (c < 6) text += face_names[c];
         else text += static_cast<char>(std::tolower(static_cast<unsigned char>(face_names[c - 6])));
     }

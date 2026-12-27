@@ -14,6 +14,14 @@ namespace cube {
 // -1 has the same meaning as the original NNN/NN and orientation 6:
 // the corresponding identity or orientation is unconstrained. These are
 // independent fields: an orientation-only marker is not an unknown piece.
+//
+// An anonymous cubie (cp/ep = -1) may carry one orientation-only marker in
+// co/eo. Values 0..base-1 are the legacy '@' marker: the Kociemba orientation
+// (the cubie's U/D reference sticker, F/B for E-slice edges). Values >= base
+// are colored markers, marker_value(color, slot, base): the sticker in the
+// given slot of the position's corner_facelets / edge_facelets triple shows
+// logical color 0..5 (URFDLB); every other sticker and the identity are free.
+// Moves advance the slot exactly like an orientation, so the color is kept.
 struct PatternState {
     std::array<std::int8_t, 8> cp{}, co{};
     std::array<std::int8_t, 12> ep{}, eo{};
@@ -23,12 +31,37 @@ struct PatternState {
     bool operator==(const PatternState&) const = default;
 };
 
+[[nodiscard]] constexpr int marker_value(int color, int slot, int base) noexcept { return base * (1 + color) + slot; }
+// Logical color of a colored marker, or -1 for an unknown/legacy/plain orientation.
+[[nodiscard]] constexpr int marker_color(int value, int base) noexcept { return value >= base ? value / base - 1 : -1; }
+[[nodiscard]] constexpr int marker_slot(int value, int base) noexcept { return value % base; }
+// Exclusive upper bound of a co (base 3) / eo (base 2) entry.
+[[nodiscard]] constexpr int orientation_limit(int base) noexcept { return base * 7; }
+// Advances an orientation entry (plain, legacy or colored) by a move's twist.
+[[nodiscard]] constexpr int advance_orientation(int value, int delta, int base) noexcept {
+    if (value < 0) return -1;
+    const int slot = value % base + delta;
+    return value - value % base + (slot >= base ? slot - base : slot);
+}
+// Kociemba orientation implied by an entry, -1 when it is not determined.
+// Colored U/D markers determine it for corners and edges, R/L markers for edges.
+[[nodiscard]] constexpr int implied_orientation(bool corner, int value) noexcept {
+    const int base = corner ? 3 : 2;
+    if (value < base) return value < 0 ? -1 : value;
+    const int color = value / base - 1, slot = value % base;
+    if (color == 0 || color == 3) return slot;
+    if (!corner && (color == 1 || color == 4)) return slot ^ 1;
+    return -1;
+}
+
 [[nodiscard]] PatternState pattern_from_cube(const CubeState&, bool include_centers = false);
 [[nodiscard]] PatternState apply_pattern(const PatternState&, Move);
 [[nodiscard]] PatternState apply_pattern(const PatternState&, std::span<const Move>);
 [[nodiscard]] Validation validate_pattern(const PatternState&);
 // 54 URFDLB facelets. ?/. = unspecified; lowercase colors = ignore cubie
-// orientation; @ on one sticker (others unspecified) = orientation only.
+// orientation; @ on one sticker (others unspecified) = orientation only;
+// a digit 0..5 on one sticker (others unspecified) = this sticker shows color
+// URFDLB[digit], identity of its cubie unknown (colored orientation marker).
 // Center orientation arrows are a separate center_ori field; this color/marker
 // text format does not serialize arrows.
 [[nodiscard]] PatternState parse_pattern_facelets(std::string_view);
@@ -53,7 +86,12 @@ struct PatternRequest {
     // complete output in PatternReport. The report.results counter is always
     // maintained, regardless of collection.
     bool collect_solutions = true;
+    // Accept goals that differ by a final turn of the modulo face: the face
+    // physically on U in the input orientation (opposite the bottom color),
+    // i.e. logical_face(pattern.frame, Face::U), unless modulo_u_face >= 0
+    // names a logical face explicitly.
     bool modulo_u = true;
+    int modulo_u_face = -1;
     bool remove_u_symmetric_prefix = true;
     bool forbid_consecutive_same_symbol = true;
     bool reject_alternating_triples = true;
@@ -125,6 +163,8 @@ struct PatternReport {
 using PatternSolutionCallback = std::function<void(const PatternSolution&)>;
 using PatternProgressCallback = std::function<void(const PatternProgress&)>;
 
+// Logical face whose turns form the modulo-U goal orbit of a request.
+[[nodiscard]] Face modulo_face(const PatternRequest&) noexcept;
 [[nodiscard]] PatternReport enumerate_pattern(const PatternRequest&,
     PatternSolutionCallback on_solution = {}, PatternProgressCallback on_progress = {});
 [[nodiscard]] Validation verify_pattern_solution(const PatternRequest&, const PatternSolution&);

@@ -3,6 +3,9 @@
 #include "ui_icons.hpp"
 
 #include <QHBoxLayout>
+#include <QMenu>
+#include <QMouseEvent>
+#include <QPainter>
 #include <QResizeEvent>
 #include <QSignalBlocker>
 #include <algorithm>
@@ -12,7 +15,7 @@
 OriginalEditorView::OriginalEditorView(QWidget *parent)
     : QWidget(parent), canvas_(new CubeCanvas(false, this)), autoFix_(new QCheckBox(this)),
       brushCaption_(new QLabel(this)), brushSwatch_(new QLabel(this)), viewBar_(new QFrame(this)),
-      resetCamera_(new QToolButton(this)) {
+      undoBtn_(new QToolButton(this)), redoBtn_(new QToolButton(this)), resetCamera_(new QToolButton(this)) {
     setObjectName("originalEditorView");
     auto policy = QSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     policy.setHeightForWidth(true);
@@ -48,6 +51,24 @@ OriginalEditorView::OriginalEditorView(QWidget *parent)
     }
     viewButtons_[0]->setChecked(true);
 
+    undoBtn_->setObjectName("undoButton");
+    undoBtn_->setProperty("subtleIcon", true);
+    undoBtn_->setCursor(Qt::PointingHandCursor);
+    undoBtn_->setEnabled(false);
+    connect(undoBtn_, &QToolButton::clicked, this, [this] {
+        if (onUndo)
+            onUndo();
+    });
+
+    redoBtn_->setObjectName("redoButton");
+    redoBtn_->setProperty("subtleIcon", true);
+    redoBtn_->setCursor(Qt::PointingHandCursor);
+    redoBtn_->setEnabled(false);
+    connect(redoBtn_, &QToolButton::clicked, this, [this] {
+        if (onRedo)
+            onRedo();
+    });
+
     resetCamera_->setObjectName("resetCameraButton");
     resetCamera_->setProperty("subtleIcon", true);
     resetCamera_->setCursor(Qt::PointingHandCursor);
@@ -66,7 +87,8 @@ OriginalEditorView::OriginalEditorView(QWidget *parent)
     brushCaption_->setAttribute(Qt::WA_TransparentForMouseEvents);
 
     brushSwatch_->setObjectName("brushSwatch");
-    brushSwatch_->setAttribute(Qt::WA_TransparentForMouseEvents);
+    brushSwatch_->setCursor(Qt::PointingHandCursor);
+    brushSwatch_->installEventFilter(this);
 
     retranslateUi();
     updateBrush();
@@ -125,16 +147,21 @@ void OriginalEditorView::setAutoFix(bool enabled) {
 bool OriginalEditorView::autoFix() const {
     return autoFix_->isChecked();
 }
+void OriginalEditorView::setUndoRedoEnabled(bool canUndo, bool canRedo) {
+    undoBtn_->setEnabled(canUndo);
+    redoBtn_->setEnabled(canRedo);
+}
 
 void OriginalEditorView::retranslateUi() {
     autoFix_->setText(trUi("自动修正", "Auto-Fix"));
     autoFix_->setToolTip(trUi("按原版规则在左键染色后自动修正魔方颜色。",
                               "Automatically fix sticker conflicts after left-click painting."));
-    brushCaption_->setText(trUi("画笔", "Brush"));
     brushSwatch_->setAccessibleName(trUi("当前画笔颜色", "Current brush color"));
     viewButtons_[0]->setText(trUi("经典", "Classic"));
     viewButtons_[1]->setText("2D");
     viewButtons_[2]->setText("3D");
+    undoBtn_->setToolTip(trUi("撤销 (Ctrl+Z)", "Undo (Ctrl+Z)"));
+    redoBtn_->setToolTip(trUi("重做 (Ctrl+Y)", "Redo (Ctrl+Y)"));
     resetCamera_->setToolTip(trUi("重置 3D 观察视角", "Reset 3D camera angle"));
     updateBrush();
 }
@@ -142,22 +169,72 @@ void OriginalEditorView::retranslateUi() {
 void OriginalEditorView::updateIcons() {
     const double uiScale = std::max(0.75, width() / 500.0);
     const QColor ink = dark_ ? QColor("#9cb0c6") : QColor("#52667a");
-    resetCamera_->setIcon(uiIcon(UiIcon::ResetCamera, ink, qRound(14 * uiScale)));
-    resetCamera_->setIconSize(QSize(qRound(14 * uiScale), qRound(14 * uiScale)));
+    const int px = qRound(14 * uiScale);
+    undoBtn_->setIcon(uiIcon(UiIcon::Undo, ink, px));
+    undoBtn_->setIconSize(QSize(px, px));
+    redoBtn_->setIcon(uiIcon(UiIcon::Redo, ink, px));
+    redoBtn_->setIconSize(QSize(px, px));
+    resetCamera_->setIcon(uiIcon(UiIcon::ResetCamera, ink, px));
+    resetCamera_->setIconSize(QSize(px, px));
 }
 
 void OriginalEditorView::updateBrush() {
     const auto index = cube::face_names.find(brush_);
     const auto &color = canvas_->colors()[index == std::string_view::npos ? 6 : index];
+    // The caption names the number key that selects this brush.
+    brushCaption_->setText(index == std::string_view::npos
+                               ? trUi("画笔", "Brush")
+                               : trUi("画笔 · %1", "Brush · %1").arg(static_cast<int>(index) + 1));
     const double uiScale = std::max(0.75, width() / 500.0);
     const int radius = std::max(4, qRound(6 * uiScale));
-    brushSwatch_->setStyleSheet(QString("background:%1;border:2px solid %2;border-radius:%3px;")
+    brushSwatch_->setStyleSheet(QString("QLabel#brushSwatch{background:%1;border:2px solid %2;border-radius:%3px;}"
+                                        "QLabel#brushSwatch:hover{border-color:%4;}")
                                     .arg(color.name(), dark_ ? "#7a90a8" : "#64788c")
-                                    .arg(radius));
+                                    .arg(radius)
+                                    .arg(dark_ ? "#6bb0f2" : "#2568b0"));
     brushSwatch_->setToolTip(
-        trUi("当前画笔：%1 面颜色（%2）。点击中心色块选取画笔。",
-             "Active brush: %1 face (%2). Left-click a center sticker to pick.")
+        trUi("当前画笔：%1 面颜色（%2）。点击此处、中心色块或按 1–6 切换画笔；Ctrl＋左键以此颜色仅标朝向。",
+             "Active brush: %1 face (%2). Click here, a center sticker or press 1-6 to switch; "
+             "Ctrl+Left marks orientation only in this color.")
             .arg(QChar::fromLatin1(brush_), color.name()));
+}
+
+void OriginalEditorView::showBrushMenu() {
+    QMenu menu(this);
+    menu.setObjectName("brushMenu");
+    const int px = std::max(12, qRound(16 * std::max(0.75, width() / 500.0)));
+    for (int i = 0; i < 6; ++i) {
+        const char letter = cube::face_names[i];
+        const QColor color = canvas_->colors()[i];
+        QPixmap swatch(px * 2, px * 2);
+        swatch.setDevicePixelRatio(2);
+        swatch.fill(Qt::transparent);
+        {
+            QPainter painter(&swatch);
+            painter.setRenderHint(QPainter::Antialiasing);
+            painter.setPen(QPen(color.darker(135), 1.0));
+            painter.setBrush(color);
+            painter.drawRoundedRect(QRectF(1, 1, px - 2, px - 2), 3, 3);
+        }
+        auto *action = menu.addAction(QIcon(swatch), trUi("%1 面颜色", "Face %1 color").arg(QChar::fromLatin1(letter)) +
+                                                     QString("\t%1").arg(i + 1));
+        action->setCheckable(true);
+        action->setChecked(letter == brush_);
+        connect(action, &QAction::triggered, this, [this, letter] {
+            if (onBrushPicked)
+                onBrushPicked(letter);
+        });
+    }
+    menu.exec(brushSwatch_->mapToGlobal(QPoint(0, brushSwatch_->height() + 2)));
+}
+
+bool OriginalEditorView::eventFilter(QObject *watched, QEvent *event) {
+    if (watched == brushSwatch_ && event->type() == QEvent::MouseButtonRelease &&
+        static_cast<QMouseEvent *>(event)->button() == Qt::LeftButton) {
+        showBrushMenu();
+        return true;
+    }
+    return QWidget::eventFilter(watched, event);
 }
 
 void OriginalEditorView::arrangeChildren() {
@@ -184,12 +261,14 @@ void OriginalEditorView::arrangeChildren() {
         return QRect(qRound(x * scale), qRound(y * scale), qRound(w * scale), qRound(h * scale));
     };
 
-    // Top row: inline view switcher on top-left, optional 3D camera reset on top-right.
+    // Top row: inline view switcher + Undo/Redo on top-left, optional 3D camera reset on top-right.
     viewBar_->setGeometry(area(4, 2, 118, 19));
+    undoBtn_->setGeometry(area(126, 2, 22, 19));
+    redoBtn_->setGeometry(area(150, 2, 22, 19));
     resetCamera_->setGeometry(area(306, 2, 22, 19));
     // Bottom-left: Auto-Fix; Bottom-right: compact brush indicator.
     autoFix_->setGeometry(area(4, 212, 92, 19));
-    brushCaption_->setGeometry(area(276, 174, 42, 14));
+    brushCaption_->setGeometry(area(267, 174, 60, 14));
     brushSwatch_->setGeometry(area(283, 190, 28, 28));
 
     switch (view_) {
@@ -211,6 +290,8 @@ void OriginalEditorView::arrangeChildren() {
     updateBrush();
     updateIcons();
     viewBar_->raise();
+    undoBtn_->raise();
+    redoBtn_->raise();
     resetCamera_->raise();
     autoFix_->raise();
     brushCaption_->raise();

@@ -43,7 +43,7 @@
   <tr><th>手势</th><th>行为</th></tr>
   <tr><td>非中心贴纸左键</td><td>用当前选中颜色填入该贴纸。</td></tr>
   <tr><td>Shift + 左键</td><td>标记“忽略块朝向”（黑底交叉斜线）；Shift 与 Ctrl 同时按下时 Shift 优先。</td></tr>
-  <tr><td>Ctrl + 左键</td><td>标记“仅朝向”（黑底单向斜线 <code>@</code>），只约束朝向不指定块身份。</td></tr>
+  <tr><td>Ctrl + 左键</td><td>标记“仅朝向”（黑底单向斜线，斜线为当前画笔色）：该贴纸必须显示画笔颜色，但不指定是哪一块。六种颜色均可使用，可混合多种颜色；文本形式为数字 <code>0</code>–<code>5</code>（依次对应 U R F D L B 中心色），旧格式 <code>@</code> 仍兼容。</td></tr>
   <tr><td>非中心贴纸右键 / 中键</td><td>仅清空当前单个贴纸，不改动同块其他贴纸。</td></tr>
   <tr><td>中心贴纸左键</td><td>拾取该中心颜色为当前画笔色。</td></tr>
   <tr><td>中心贴纸右键 / 中键</td><td>启用中心方向约束时打开中心方向编辑窗口。</td></tr>
@@ -72,6 +72,8 @@
   <tr><td>Cross 快速求解</td><td><code>Ctrl+Shift+X</code></td><td>聚焦公式输入框</td><td><code>Ctrl+L</code></td></tr>
 </table>
 <p>此外保留原版习惯：公式框内按 <code>Enter</code> 应用公式，<code>Delete</code> 删除选中结果行，<code>Ctrl+F</code> 保存最后一条求解公式到 <code>data/ctrlFsave.txt</code>，<code>F1</code> 打开对应语言帮助。</p>
+<p>新增便捷操作：公式框右侧 <code>×</code> 一键清空，框内按 <code>↑</code> / <code>↓</code> 调出最近 30 条已应用公式（重启后保留），输入时组框标题实时显示步数或“无法识别”；“编辑”菜单提供撤销 / 重做贴纸编辑（<code>Ctrl+Z</code> / <code>Ctrl+Y</code>）；非文本焦点下按数字键 <code>1</code>–<code>6</code> 切换画笔色，点击画笔色块可弹出六色选择菜单。公式窗口底部状态栏显示当前搜索进度与结果数，右键结果可“复制全部公式”，“模 U”复选框旁的色块提示当前实际被归并的顶面颜色。</p>
+<p>外观与结果区：“选项 → 配色方案”可在默认配色、柔和标准、高对比之间切换（默认配色即原有颜色，不会被改动；切换会替换你自定义过的颜色，届时会先询问）；“选项 → 贴纸显示颜色字母”在每张贴纸上叠加其颜色对应的 U/R/F/D/L/B 字母，便于色觉辨识，结果列表缩略图不显示。状态栏平时显示简短提示，按住 Shift 或 Ctrl 时改为显示对应标记规则；画笔标题显示对应数字键（如“画笔 · 1”）。公式窗口中鼠标悬停的结果行会高亮，右键某条结果可“复制此公式”或“仅添加此条到主窗口”，底部状态行精简为“状态 · 条数 · 深度 · 用时 · 最佳 MCC”，节点数等完整信息见悬停提示。</p>
 </section>
 
 <section id="results"><h2>结果列表、一键复制与多线程最优搜索</h2>
@@ -91,7 +93,7 @@
 <section id="formula"><h2>公式求解、起手预旋转、精细限制与 MCC 手感排序</h2>
 <p>公式窗口面向竞速玩家做了深度增强：</p>
 <ul>
-  <li><strong>模 U（Modulo U）</strong>：默认开启，求解到达复原或其逻辑 U / U' / U2 等价态即止，不输出末尾 U；必需的首步 U 保留为真实动作并以 <code>[U]</code> 括起显示，不改变真实计步。</li>
+  <li><strong>模 U（Modulo U）</strong>：默认开启，求解到达复原或其顶层 U / U' / U2 等价态即止（“顶层”指输入状态中实际朝上的那一面，即底色的对面，换底色后随之改变），不输出末尾 U；必需的首步 U 保留为真实动作并以 <code>[U]</code> 括起显示，不改变真实计步。</li>
   <li><strong>Cross 快速求解与起手预旋转（4 种 / 24 种）</strong>：Cross 快速求解弹窗默认白底（可切换 6 种底色），以<strong>三色色块 + 具体颜色 Pair（如 <code>白-蓝红 Pair</code>）</strong>勾选 0–4 组 F2L Pair。在公式窗口“高级设置 → 起手预旋转”中可切换<strong>水平预旋转 <code>y/y2/y'</code>（4 种）</strong>或<strong>全空间预旋转 <code>x/y/z</code>（24 种）</strong>：预旋转仅发生在所有转动之前，后续不再转体，且严格保证做完后底色落在物理 D 底面（支持高手起手 <code>x/z</code> 斜握配合双层/中层转动如 <code>[x'] R r U</code> 将底色带回 D 面）；输出时预旋转以中括号 <code>[y']</code> 显示。</li>
   <li><strong>逐动作精细限制</strong>：左键勾选/取消字母开关；<strong>右键任意动作复选框</strong>可弹出菜单单独禁用 <code>90°</code>、<code>180°</code> 或 <code>-90°</code>，也可展开“高级设置”点击紧邻转动角度的<strong>精细限制</strong>打开 54 动作矩阵。禁用 <code>F2</code> 等半转时，引擎会自动杜绝 <code>F F</code>、<code>F' F'</code> 以及 <code>F B F</code> 等同层合成绕过。</li>
   <li><strong>快捷复制与原生 MCC 手感排序</strong>：方法二公式窗口内<strong>双击任意公式行</strong>（或选中后右键复制）即可快捷复制公式，并弹出悬浮的 <code>✓ 已复制到剪贴板</code> 提示框。内置 Trangium MCC（Move Count Coefficient）C++20 原生引擎，支持通过“显示顺序”下拉框实时切换 <strong>默认 / HTM / MCC</strong>，并在“高级设置 → MCC 设置”中调整全部 10 项手感参数及“去起手 U（忽略 pre-AUF）”。</li>

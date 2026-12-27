@@ -160,15 +160,27 @@ void direction_and_goal_checks() {
     require(report.solutions.size()==1&&format_moves(report.solutions[0].moves)=="R'","Solve U R must admit R' leaving residual U");
     r.direction=PatternDirection::Generate;
     require(enumerate_pattern(r).solutions.empty(),"Generate U R must not inherit inverse of the modulo-U solver");
+    // Modulo U is anchored to the face physically on U in the input orientation
+    // (opposite the bottom color), whatever its logical color is.
     for(const auto& orientation:frame_words())for(int power=1;power<=3;++power) {
-        auto c=cube::apply(CubeState{},Move{'U',static_cast<std::uint8_t>(power)});
-        c=cube::apply(c,orientation);
+        auto c=cube::apply(CubeState{},orientation);
+        c=cube::apply(c,Move{'U',static_cast<std::uint8_t>(power)});
+        r=bounded_request("");r.modulo_u=true;
         r.pattern=pattern_from_cube(c,true);r.direction=PatternDirection::Solve;r.max_turns=0;r.allowed_moves=parse_moves("x y z");
         report=enumerate_pattern(r);
-        require(report.solutions.size()==1&&report.solutions[0].turn_cost==0&&report.solutions[0].moves.empty(),"Oriented-center U orbit must be a true zero-action goal in every frame");
-        c=cube::apply(CubeState{},Move{'R',1});c=cube::apply(c,orientation);
+        require(report.solutions.size()==1&&report.solutions[0].turn_cost==0&&report.solutions[0].moves.empty(),"Oriented-center physical-U orbit must be a true zero-action goal in every frame");
+        c=cube::apply(CubeState{},orientation);c=cube::apply(c,Move{'R',1});
         r.pattern=pattern_from_cube(c,false);
-        require(enumerate_pattern(r).solutions.empty(),"Free viewing rotation must not turn logical R into a zero-cost U goal");
+        require(enumerate_pattern(r).solutions.empty(),"Free viewing rotation must not turn physical R into a zero-cost U goal");
+        // A logical-U turn viewed from another orientation is a goal only when
+        // that logical face is the input's physical U, or when named explicitly.
+        c=cube::apply(CubeState{},Move{'U',static_cast<std::uint8_t>(power)});c=cube::apply(c,orientation);
+        r.pattern=pattern_from_cube(c,false);
+        const bool on_top=logical_face(c.frame,Face::U)==Face::U;
+        require(enumerate_pattern(r).solutions.empty()!=on_top,"Modulo face must follow the input's physical U");
+        r.modulo_u_face=static_cast<int>(Face::U);
+        require(enumerate_pattern(r).solutions.size()==1,"Explicit modulo face must accept its own orbit");
+        r.modulo_u_face=-1;
     }
     // A specified center is a real goal constraint, even when no cubie is constrained.
     r=PatternRequest{};r.pattern.center_ori[1]=1;r.modulo_u=true;r.allowed_moves=parse_moves("R'");r.max_turns=1;r.max_results=0;r.heuristic=PatternHeuristic::None;

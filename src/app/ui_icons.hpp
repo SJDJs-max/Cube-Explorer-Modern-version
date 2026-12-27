@@ -28,7 +28,9 @@ enum class UiIcon {
     MaskTop,
     ResetCamera,
     Copy,
-    Check
+    Check,
+    Undo,
+    Redo
 };
 
 inline QIcon uiIcon(UiIcon kind, const QColor &color = QColor(), int size = 16) {
@@ -257,6 +259,28 @@ inline QIcon uiIcon(UiIcon kind, const QColor &color = QColor(), int size = 16) 
         tick.lineTo(8.4, 14.6);
         tick.lineTo(16.0, 5.8);
         p.drawPath(tick);
+        break;
+    }
+    case UiIcon::Undo: {
+        QPainterPath path;
+        path.moveTo(4.2, 8.2);
+        path.lineTo(12.2, 8.2);
+        path.arcTo(QRectF(8.6, 8.2, 7.2, 7.2), 90, -180);
+        path.lineTo(7.4, 15.4);
+        p.drawPath(path);
+        p.drawLine(QPointF(7.2, 5.2), QPointF(4.0, 8.2));
+        p.drawLine(QPointF(7.2, 11.2), QPointF(4.0, 8.2));
+        break;
+    }
+    case UiIcon::Redo: {
+        QPainterPath path;
+        path.moveTo(15.8, 8.2);
+        path.lineTo(7.8, 8.2);
+        path.arcTo(QRectF(4.2, 8.2, 7.2, 7.2), 90, 180);
+        path.lineTo(12.6, 15.4);
+        p.drawPath(path);
+        p.drawLine(QPointF(12.8, 5.2), QPointF(16.0, 8.2));
+        p.drawLine(QPointF(12.8, 11.2), QPointF(16.0, 8.2));
         break;
     }
     }

@@ -39,9 +39,11 @@ PatternState initial(const PatternRequest& request) {
 bool reference_valid(const PatternRequest& request, const PatternSolution& solution) {
     std::vector<PatternState> goals;
     const auto target = request.direction == PatternDirection::Solve ? pattern_from_cube(CubeState{}, true) : request.pattern;
+    // Modulo U turns the face physically on U in the input orientation.
+    const char free_face = face_names[static_cast<int>(logical_face(request.pattern.frame, Face::U))];
     for (int u = 0; u < (request.modulo_u ? 4 : 1); ++u) {
         auto goal = target; goal.frame = 0;
-        if (u) goal = apply_pattern(goal, Move{'U', static_cast<std::uint8_t>(u)});
+        if (u) goal = apply_pattern(goal, Move{free_face, static_cast<std::uint8_t>(u)});
         goals.push_back(goal);
     }
     const auto start = initial(request);

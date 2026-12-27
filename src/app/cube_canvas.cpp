@@ -49,6 +49,31 @@ QColor lit(QColor color,double factor) {
     return QColor::fromRgbF(std::clamp(color.redF()*factor,0.0,1.0),
         std::clamp(color.greenF()*factor,0.0,1.0),std::clamp(color.blueF()*factor,0.0,1.0));
 }
+// Letter drawn in the sticker's own plane (follows the 3D perspective).
+// A halo (outline) is only needed over the black/striped marker fill.
+void drawStickerLetter(QPainter& painter,const QPolygonF& facelet,QChar letter,const QColor& fill,const QColor& halo) {
+    QTransform projection;
+    if(!QTransform::squareToQuad(facelet,projection))return;
+    QFont font("Segoe UI");font.setBold(true);font.setPixelSize(100);
+    QPainterPath glyph;glyph.addText(0,0,font,QString(letter));
+    const QRectF box=glyph.boundingRect();
+    if(box.isEmpty())return;
+    QTransform unit;
+    unit.translate(.5,.5);
+    const double scale=.36/std::max(box.width(),box.height());
+    unit.scale(scale,scale);
+    unit.translate(-box.center().x(),-box.center().y());
+    const QPainterPath mapped=projection.map(unit.map(glyph));
+    const double edge=std::min(QLineF(facelet[0],facelet[1]).length(),QLineF(facelet[0],facelet[3]).length());
+    painter.save();
+    if(halo.alpha()>0) {
+        painter.setBrush(Qt::NoBrush);
+        painter.setPen(QPen(halo,std::max(1.5,edge*.09),Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
+        painter.drawPath(mapped);
+    }
+    painter.fillPath(mapped,fill);
+    painter.restore();
+}
 QColor contrasting(const QColor& color) {
     return color.redF()*.2126+color.greenF()*.7152+color.blueF()*.0722>.47 ? QColor("#142031") : QColor("#f6f8fc");
 }
@@ -79,6 +104,7 @@ void CubeCanvas::setColors(const std::array<QColor,7>& colors) {colors_=colors;u
 void CubeCanvas::setColors(const std::array<QColor,6>& colors) {std::copy(colors.begin(),colors.end(),colors_.begin());update();}
 void CubeCanvas::setEditable(bool editable) {editable_=editable;if(!editable)hovered_=-1;setCursor(Qt::ArrowCursor);update();}
 void CubeCanvas::setShowFaceLabels(bool show) {labels_=show;update();}
+void CubeCanvas::setColorLetters(bool show) {colorLetters_=show;update();}
 void CubeCanvas::setDrawingMargin(double pixels) {drawingMargin_=pixels;invalidateGeometry();}
 void CubeCanvas::setCamera(double yaw, double pitch, double zoom) {
     yaw_=yaw;pitch_=std::clamp(pitch,-85.0,85.0);zoom_=std::clamp(zoom,.65,1.15);invalidateGeometry();
@@ -247,9 +273,13 @@ void CubeCanvas::paintEvent(QPaintEvent*) {
         const char value=stickers_[tile.index];
         const auto colorIndex=cube::face_names.find(static_cast<char>(std::toupper(static_cast<unsigned char>(value))));
         QColor color=colorIndex==std::string_view::npos?colors_[6]:colors_[colorIndex];
+        // Legacy '@' keeps the original U-color hatching; a colored
+        // orientation marker (digit 0..5) is hatched in its own color.
+        const bool coloredMarker=value>='0'&&value<='5';
         if(value=='@')color=colors_[0];
+        if(coloredMarker)color=colors_[value-'0'];
         const bool ignore=std::islower(static_cast<unsigned char>(value));
-        const bool marked=ignore||value=='@';
+        const bool marked=ignore||value=='@'||coloredMarker;
         if(threeD&&!marked)color=lit(color,tile.light);
         // The reference's sticker width is .85 of each physical cubie.
         const double margin=classic?(compact_?.022:.034):(threeD?.075:.064);
@@ -264,8 +294,8 @@ void CubeCanvas::paintEvent(QPaintEvent*) {
         if(marked) {
             painter.save();painter.setClipPath(shape);
             // FaceCube.pas:372-373: identity-only uses target-color diagonal
-            // crosshatching; orientation-only always uses U color, even when
-            // another brush is selected. Marker semantics remain lowercase/@.
+            // crosshatching; orientation-only uses single diagonal stripes in
+            // the marker color (U color for the legacy '@').
             painter.fillPath(shape,Qt::black);
             const double edge=std::min(QLineF(facelet[0],facelet[1]).length(),
                                        QLineF(facelet[0],facelet[3]).length());
@@ -277,6 +307,21 @@ void CubeCanvas::paintEvent(QPaintEvent*) {
                     painter.drawLine(interpolate(facelet,offset,1),interpolate(facelet,offset+1,0));
             }
             painter.restore();
+        }
+        if(colorLetters_&&!compact_) {
+            // Letter of the color identity: face letters (either case), the
+            // colored marker's digit, or the legacy '@' (U color).
+            char letter=0;
+            if(colorIndex!=std::string_view::npos)letter=cube::face_names[colorIndex];
+            else if(coloredMarker)letter=cube::face_names[value-'0'];
+            else if(value=='@')letter=cube::face_names[0];
+            const bool centerArrow=tile.index%9==4&&physicalCenters_[tile.index/9]>=0;
+            const bool centerLabel=tile.index%9==4&&labels_;
+            if(letter&&!centerArrow&&!centerLabel) {
+                const QColor fill=marked?QColor("#f6f8fc"):contrasting(color);
+                const QColor halo=marked?QColor(0,0,0):QColor(0,0,0,0);
+                drawStickerLetter(painter,facelet,QChar::fromLatin1(letter),fill,halo);
+            }
         }
         if(tile.index==hovered_&&editable_) {
             painter.setBrush(QColor(255,255,255,26));painter.setPen(QPen(dark_?QColor("#a6d6ff"):QColor("#235b90"),1.8));painter.drawPath(shape);

@@ -2,6 +2,7 @@
 #include "app_common.hpp"
 #include "cube_canvas.hpp"
 #include "cube/optimal.hpp"
+#include "cube/symmetry.hpp"
 #include "ui_i18n.hpp"
 #include "ui_icons.hpp"
 #include <QClipboard>
@@ -440,7 +441,60 @@ class ResultRow final : public QFrame {
         optimal_ = std::move(optimal);
         excluded_ = std::move(excluded);
         thumbnail_->setPattern(input_);
-        setStatus("已逆置换；已有公式均已独立回放验证");
+        setStatus(trUi("已逆置换；已有公式均已独立回放验证", "Inverted; solutions verified"));
+    }
+    void conjugateInput(int symIndex) {
+        if (formula_)
+            throw std::invalid_argument("不完整魔方结果不能使用对称变换。");
+        auto conjugated = completeCube(input_);
+        conjugated.cubies = conjugate_cubie(conjugated.cubies, symIndex);
+        const auto target = pattern_from_cube(conjugated);
+        stopAndJoin();
+        const auto transform = [&](std::optional<ResultData> data) {
+            if (data) {
+                data->moves = conjugate_moves(data->moves, conjugated.frame, symIndex);
+                const auto terminal = cube::apply(conjugated, data->moves);
+                if (!is_solved(terminal) || !verify_sequence(conjugated, data->moves, terminal))
+                    throw std::logic_error("对称变换公式回放验证失败");
+                data->target = target;
+                data->start = target;
+                data->terminal = pattern_from_cube(terminal);
+                data->turns = turn_count(data->moves);
+                data->rotations = rotation_count(data->moves);
+            }
+            return data;
+        };
+        auto ordinary = transform(ordinary_);
+        auto optimal = transform(optimal_);
+        std::vector<std::string> excluded;
+        excluded.reserve(excluded_.size());
+        for (const auto &formula : excluded_)
+            excluded.push_back(format_moves(conjugate_moves(parse_moves(formula), conjugated.frame, symIndex)));
+        input_ = target;
+        ordinary_ = std::move(ordinary);
+        optimal_ = std::move(optimal);
+        excluded_ = std::move(excluded);
+        thumbnail_->setPattern(input_);
+        setStatus(trUi("已对称变换；已有公式均已独立回放验证", "Transformed; solutions verified"));
+    }
+    const std::optional<ResultData> &ordinaryResultRaw() const noexcept {
+        return ordinary_;
+    }
+    const std::optional<ResultData> &optimalResultRaw() const noexcept {
+        return optimal_;
+    }
+    void restoreResultsRaw(std::optional<ResultData> ordinary, std::optional<ResultData> optimal) {
+        ordinary_ = std::move(ordinary);
+        optimal_ = std::move(optimal);
+        if (optimal_ && optimal_->optimalityProven) {
+            QSignalBlocker blocked(optimalBox_);
+            optimalBox_->setChecked(true);
+        }
+        if (ordinary_ || optimal_)
+            setStatus(optimal_ && optimal_->optimalityProven
+                          ? trUi("已验证 · 已证明最优 (*)", "Verified · Optimal proven (*)")
+                          : trUi("已验证", "Verified"));
+        render();
     }
     bool isFormula() const {
         return formula_;

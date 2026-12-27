@@ -1,6 +1,7 @@
 #include "../src/app/formula_window.hpp"
 #include "../src/app/app_theme.hpp"
 #include <QElapsedTimer>
+#include <QScrollBar>
 #include <QThread>
 #include <iostream>
 #include <stdexcept>
@@ -17,7 +18,7 @@ void waitIdle(FormulaWindow &window) {
     timer.start();
     while (window.busy() && timer.elapsed() < 10000) {
         QApplication::processEvents();
-        QThread::msleep(1);
+        QThread::yieldCurrentThread();
     }
     require(!window.busy(), "Search did not actually stop within timeout");
     QApplication::processEvents();
@@ -269,6 +270,18 @@ int main(int argc, char **argv) {
         require(destruction.elapsed() < 1000,
                 "Destructor must cancel acknowledgement wait without blocking the GUI join");
         {
+            // U R F D r cannot move the marked sticker on the left-back edge.
+            FormulaWindow blocked(parse_pattern_facelets("?2L?F2UL???BUDD?DDBD?LLRLL?BB?BBB?BB?2R2UU?UUD??RR?RR?"), false, {});
+            blocked.findChild<QCheckBox *>("formulaMove_L")->setChecked(false);
+            blocked.findChild<QCheckBox *>("formulaMove_B")->setChecked(false);
+            blocked.findChild<QCheckBox *>("formulaCategory_1")->setChecked(true);
+            blocked.findChild<QCheckBox *>("formulaMove_r")->setChecked(true);
+            blocked.startSearch();
+            waitIdle(blocked);
+            const auto text = blocked.findChild<QPlainTextEdit *>("formulaOutput")->toPlainText();
+            require(text.contains("无法求解") && !text.contains("计算完成"), "Unreachable pattern must explain zero results");
+        }
+        {
             std::vector<ResultData> sortedOut;
             FormulaWindow fine(pattern_from_cube(cube::apply(CubeState{}, parse_moves("R U R'"))), false,
                                [&](ResultData d) { sortedOut.push_back(std::move(d)); });
@@ -291,6 +304,8 @@ int main(int argc, char **argv) {
             fine.startSearch();
             waitIdle(fine);
             require(fine.resultCount() == 0, "Banning F2 in FormulaWindow still emitted F F / F' F'");
+            require(fine.findChild<QPlainTextEdit *>("formulaOutput")->toPlainText().contains("指定步数范围"),
+                    "A bounded search must report its turn range when no formula matches");
             for (char c : std::string("URFDLB"))
                 fine.findChild<QCheckBox *>("formulaMove_" + QString(c))->setChecked(true);
             fine.setMovePowerEnabled(2, 1, true);
@@ -352,6 +367,37 @@ int main(int argc, char **argv) {
             auto *toast = fine.findChild<QLabel *>("formulaCopyToast");
             require(toast && toast->isVisible() && toast->text().contains("已复制到剪贴板"),
                     "Double-clicking formula line did not show floating copy toast");
+        }
+        // Live MCC sort >1000 results and scrollbar position preservation:
+        {
+            std::string dfRaw(54, '?');
+            for (int f = 0; f < 6; ++f)
+                dfRaw[f * 9 + 4] = face_names[f];
+            dfRaw[25] = 'F';
+            dfRaw[28] = 'D';
+            const auto dfPattern = apply_pattern(parse_pattern_facelets(dfRaw), parse_moves("F"));
+            FormulaWindow live(dfPattern, false, {});
+            live.show();
+            live.setModuloU(false);
+            live.setMccSortMode(2);
+            live.findChild<QSpinBox *>("formulaResultLimit")->setValue(1150);
+            live.smokeConfigure(dfPattern, 4);
+            for (char c : std::string("URFDLB"))
+                live.findChild<QCheckBox *>("formulaMove_" + QString(c))->setChecked(true);
+            live.startSearch();
+            waitIdle(live);
+            auto *liveOut = live.findChild<QPlainTextEdit *>("formulaOutput");
+            require(live.resultCount() > 1000, "Expected >1000 results in live sort test");
+            require(!liveOut->toPlainText().contains("实时显示排序前 1000 条"),
+                    "Finished search must display all sorted results, not capped footer");
+            auto *vbar = liveOut->verticalScrollBar();
+            QApplication::processEvents();
+            require(vbar->maximum() > 20, "Expected scrollable output for >1000 results");
+            const int midPos = vbar->maximum() / 2;
+            vbar->setValue(midPos);
+            live.setMccSortMode(1); // triggers rebuildOutput()
+            require(std::abs(vbar->value() - midPos) <= 2,
+                    "rebuildOutput() must preserve scroll position instead of jumping to top");
         }
         std::cout << "formula_window_tests: " << checks << " checks passed\n";
     } catch (const std::exception &error) {

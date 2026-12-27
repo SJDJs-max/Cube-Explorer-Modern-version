@@ -26,6 +26,7 @@ class OriginalEditorView final : public QWidget {
     void setBrush(char brush);
     void setAutoFix(bool enabled);
     [[nodiscard]] bool autoFix() const;
+    void setUndoRedoEnabled(bool canUndo, bool canRedo);
     void retranslateUi();
     [[nodiscard]] CubeCanvas *canvas() const noexcept {
         return canvas_;
@@ -40,9 +41,16 @@ class OriginalEditorView final : public QWidget {
     std::function<void(int, Qt::MouseButton, Qt::KeyboardModifiers)> onSticker;
     std::function<void(bool)> onAutoFix;
     std::function<void(int)> onViewChanged;
+    std::function<void()> onUndo;
+    std::function<void()> onRedo;
+    // Brush picked from the swatch's palette menu (URFDLB color letter).
+    std::function<void(char)> onBrushPicked;
+    // Opens the 6-color palette below the brush swatch (also used by tests).
+    void showBrushMenu();
 
   protected:
     void resizeEvent(QResizeEvent *event) override;
+    bool eventFilter(QObject *watched, QEvent *event) override;
 
   private:
     CubeCanvas *canvas_;
@@ -51,6 +59,8 @@ class OriginalEditorView final : public QWidget {
     QLabel *brushSwatch_;
     QFrame *viewBar_;
     std::array<QToolButton *, 3> viewButtons_{};
+    QToolButton *undoBtn_;
+    QToolButton *redoBtn_;
     QToolButton *resetCamera_;
     int view_ = 0;
     char brush_ = 'U';

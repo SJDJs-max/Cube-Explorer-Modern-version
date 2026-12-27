@@ -20,7 +20,7 @@ find_package(Threads REQUIRED)
 target_link_libraries(cube_core PUBLIC Threads::Threads)
 
 if(BUILD_TESTING)
-  foreach(test_name model_tests twophase_tests optimal_tests pattern_tests pattern_model_cross_tests integration_tests template_search_tests user_regression_tests pattern_performance_tests mcc_tests)
+  foreach(test_name model_tests symmetry_tests twophase_tests optimal_tests pattern_tests pattern_model_cross_tests integration_tests template_search_tests user_regression_tests pattern_performance_tests mcc_tests marker_tests search_exactness_tests)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${test_name}.cpp")
       add_executable(${test_name} tests/${test_name}.cpp)
       target_link_libraries(${test_name} PRIVATE cube_core)

@@ -47,6 +47,8 @@ inline void runUiSmoke(MainWindow &window, QApplication &app, const QString &scr
               "Main window must have no decorative progress bar");
         check(window.findChild<QAction *>("lsllBatchAction") == nullptr, "LSLL action must be removed");
         check(window.findChild<QAction *>("xcrossMenuAction") != nullptr, "Cross quick solver action missing");
+        check(window.findChild<QAction *>("patternEditorMenuAction") != nullptr, "Pattern editor action missing");
+        check(window.statusBar() && window.statusBar()->isVisible(), "Status bar must be visible");
         const std::array<QColor, 7> defaults = {QColor(255, 255, 255), QColor(238, 0, 0),   QColor(0, 216, 0),
                                                 QColor(254, 254, 0),   QColor(255, 161, 0), QColor(0, 0, 242),
                                                 QColor(128, 128, 128)};
@@ -115,7 +117,9 @@ inline void runUiSmoke(MainWindow &window, QApplication &app, const QString &scr
             check(window.rect().contains(QRect(input->mapTo(&window, QPoint()), input->size())),
                   "Formula input clipped during proportional resizing");
             auto *group = window.findChild<QGroupBox *>("formulaInputGroup");
-            check(window.height() - group->mapTo(&window, group->rect().bottomRight()).y() <= 18,
+            check(window.centralWidget()->height() -
+                          group->mapTo(window.centralWidget(), group->rect().bottomRight()).y() <=
+                      18,
                   "Unused bottom strip below formula input must be removed");
             const auto polygon = window.canvas()->stickerPolygon(22).boundingRect();
             check(std::abs(polygon.width() - polygon.height()) < 1, "Sticker square stretched during resize");
@@ -177,7 +181,11 @@ inline void runUiSmoke(MainWindow &window, QApplication &app, const QString &scr
         window.editSticker(13, Qt::LeftButton, Qt::NoModifier);
         check(window.brush() == 'R', "Center left click must pick color");
         window.editSticker(0, Qt::LeftButton, Qt::ControlModifier);
-        check(window.rawFacelets()[0] == '@', "Ctrl paint must use orientation marker");
+        check(window.rawFacelets()[0] == '1', "Ctrl paint must use an orientation marker in the brush color");
+        window.editSticker(4, Qt::LeftButton, Qt::NoModifier);
+        window.editSticker(2, Qt::LeftButton, Qt::ControlModifier);
+        check(window.rawFacelets()[2] == '0', "Ctrl paint must follow the selected brush color");
+        window.editSticker(13, Qt::LeftButton, Qt::NoModifier);
         window.editSticker(1, Qt::LeftButton, Qt::ShiftModifier | Qt::ControlModifier);
         check(window.rawFacelets()[1] == 'r', "Shift must take priority over Ctrl");
         const auto before = window.rawFacelets();
@@ -249,31 +257,98 @@ inline void runUiSmoke(MainWindow &window, QApplication &app, const QString &scr
             check(joined.contains("撤销") && joined.contains("复制") && joined.contains("粘贴") &&
                       joined.contains("全选") && !joined.contains("Paste") && !joined.contains("Select All"),
                   "Formula input context menu was not fully localized to Chinese");
+            input->setText("R U R' U'");
+            settle();
+            QToolButton *clear = nullptr;
+            for (auto *button : input->findChildren<QToolButton *>())
+                if (button->isVisible())
+                    clear = button;
+            check(clear != nullptr, "Formula input clear button missing");
+            const int centerGap = std::abs(clear->geometry().center().y() - input->rect().center().y());
+            shot("-formula-input", window.findChild<QGroupBox *>("formulaInputGroup"));
+            // Optional palettes and color letters; the default palette is untouched.
+            {
+                auto *defaults = window.findChild<QAction *>("palettePreset0");
+                auto *soft = window.findChild<QAction *>("palettePreset1");
+                auto *contrast = window.findChild<QAction *>("palettePreset2");
+                auto *letters = window.findChild<QAction *>("stickerLettersAction");
+                check(defaults && soft && contrast && letters, "Palette / sticker letter actions missing");
+                std::vector<CubeCanvas *> canvases;
+                for (auto *widget : window.findChildren<QWidget *>())
+                    if (auto *canvas = dynamic_cast<CubeCanvas *>(widget))
+                        canvases.push_back(canvas);
+                CubeCanvas *editorCanvas = nullptr;
+                for (auto *canvas : canvases)
+                    if (canvas->isVisible() && canvas->width() > 200)
+                        editorCanvas = canvas;
+                check(editorCanvas != nullptr, "Editor canvas missing");
+                check(editorCanvas->colors()[1] == QColor(238, 0, 0) && defaults->isChecked(),
+                      "Default palette must stay the program default");
+                soft->trigger();
+                check(editorCanvas->colors()[1] == QColor("#c41e3a") && editorCanvas->colors()[5] == QColor("#0051ba") &&
+                          soft->isChecked() && !defaults->isChecked(),
+                      "Soft palette not applied");
+                letters->trigger();
+                check(letters->isChecked() && editorCanvas->colorLetters(), "Sticker letters not enabled");
+                shot("-letters-soft-day");
+                contrast->trigger();
+                check(editorCanvas->colors()[2] == QColor("#00b36b") && contrast->isChecked(), "High-contrast palette not applied");
+                window.setDark(true);
+                shot("-letters-contrast-night");
+                window.setDark(false);
+                letters->trigger();
+                defaults->trigger();
+                check(!editorCanvas->colorLetters() && editorCanvas->colors()[1] == QColor(238, 0, 0) && defaults->isChecked(),
+                      "Restoring default palette / hiding letters failed");
+                for (auto *canvas : canvases)
+                    check(!canvas->colorLetters(), "Sticker letters still on after toggling off");
+            }
+            // Status hint follows the held modifier; the brush caption names its number key.
+            check(window.idleStatusHint(Qt::NoModifier).contains("Shift / Ctrl") &&
+                      window.idleStatusHint(Qt::ControlModifier).startsWith("Ctrl") &&
+                      window.idleStatusHint(Qt::ShiftModifier).startsWith("Shift") &&
+                      window.idleStatusHint(Qt::ShiftModifier | Qt::ControlModifier).startsWith("Shift"),
+                  "Modifier-specific status hints wrong");
+            {
+                auto *caption = window.findChild<QLabel *>("brushCaption");
+                check(caption && QRegularExpression("^画笔 · [1-6]$").match(caption->text()).hasMatch(),
+                      "Brush caption must show the number key");
+            }
+            check(centerGap <= 1 && input->width() - clear->geometry().right() - 1 <= 10,
+                  QString("Formula input clear button is not vertically centered at the right edge: input %1x%2, button %3,%4 %5x%6")
+                      .arg(input->width()).arg(input->height()).arg(clear->x()).arg(clear->y())
+                      .arg(clear->width()).arg(clear->height()).toStdString().c_str());
+            input->clear();
         }
         // Inverse formula button check
         window.applyFormula("R U F'");
         window.applyInverseFormula("R U F'");
         check(window.rawFacelets() == format_facelets(solved_facelets()),
               "Inverse formula button did not invert applied moves");
-        // ZBLS preset check: LL gray '?', 4 U-edges '@' (Ctrl orientation), F2L solved
+        // ZBLS preset check: LL gray '?', 4 U-edges top-color Ctrl orientation markers, F2L solved
         auto *zblsBtn = window.findChild<QToolButton *>("presetZbls");
         check(zblsBtn != nullptr, "ZBLS preset chip missing");
         zblsBtn->click();
         const auto &zblsRaw = window.rawFacelets();
-        check(zblsRaw[1] == '@' && zblsRaw[3] == '@' && zblsRaw[5] == '@' && zblsRaw[7] == '@' &&
+        check(zblsRaw[1] == '0' && zblsRaw[3] == '0' && zblsRaw[5] == '0' && zblsRaw[7] == '0' &&
                   zblsRaw[0] == '?' && zblsRaw[2] == '?' && zblsRaw[6] == '?' && zblsRaw[8] == '?' &&
                   zblsRaw[19] == '?' && zblsRaw[22] == 'F' && zblsRaw[25] == 'F' && zblsRaw[31] == 'D',
               "ZBLS preset stickers did not match specification");
         check(static_cast<bool>(validate_pattern(window.pattern())), "ZBLS preset must produce a valid pattern");
+        if (auto *letters = window.findChild<QAction *>("stickerLettersAction")) {
+            letters->trigger();
+            shot("-letters-zbls-day");
+            letters->trigger();
+        }
         shot("-zbls-day");
-        // OLLCP / COLL preset check: F2L + U corners solved, 4 U edges '@' orientation only
+        // OLLCP / COLL preset check: F2L + U corners solved, 4 U edges top-color orientation only
         auto *ollcpBtn = window.findChild<QToolButton *>("presetOllcp");
         check(ollcpBtn != nullptr, "OLLCP/COLL preset chip missing");
         ollcpBtn->click();
         const auto &ollcpRaw = window.rawFacelets();
         check(ollcpRaw[0] == 'U' && ollcpRaw[2] == 'U' && ollcpRaw[6] == 'U' && ollcpRaw[8] == 'U' &&
                   ollcpRaw[18] == 'F' && ollcpRaw[20] == 'F' &&
-                  ollcpRaw[1] == '@' && ollcpRaw[3] == '@' && ollcpRaw[5] == '@' && ollcpRaw[7] == '@' &&
+                  ollcpRaw[1] == '0' && ollcpRaw[3] == '0' && ollcpRaw[5] == '0' && ollcpRaw[7] == '0' &&
                   ollcpRaw[10] == '?' && ollcpRaw[19] == '?' && ollcpRaw[37] == '?' && ollcpRaw[46] == '?',
               "OLLCP/COLL preset stickers did not match specification");
         check(static_cast<bool>(validate_pattern(window.pattern())),
@@ -451,6 +526,34 @@ inline void runUiSmoke(MainWindow &window, QApplication &app, const QString &scr
                         check(!window.leftVisible() && window.rows().size() == 2,
                               "Restarted search must retain results exclusively in popup");
                         shot("-formula-results-day", panel);
+                        // Compact status line; the full text stays in its tooltip.
+                        check(panel->statusLineText().contains("1 条") && !panel->statusLineText().contains("节点") &&
+                                  panel->statusLineFullText().contains("节点"),
+                              "Formula status line must be compact with full tooltip");
+                        {
+                            auto *output = panel->findChild<QPlainTextEdit *>("formulaOutput");
+                            check(output != nullptr, "Formula output missing");
+                            QPoint linePos(-1, -1);
+                            for (auto block = output->document()->begin(); block.isValid(); block = block.next())
+                                if (block.text().contains("(0f")) {
+                                    linePos = output->cursorRect(QTextCursor(block)).center() + QPoint(4, 0);
+                                    break;
+                                }
+                            check(linePos.y() >= 0 && panel->resultIndexAt(linePos) == 0,
+                                  "Result line under the cursor not resolved");
+                            check(panel->resultIndexAt(QPoint(4, output->viewport()->height() - 3)) == -1,
+                                  "Empty area must not resolve to a result");
+                            QMouseEvent move(QEvent::MouseMove, QPointF(linePos), QPointF(output->viewport()->mapToGlobal(linePos)),
+                                             Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+                            QApplication::sendEvent(output->viewport(), &move);
+                            check(output->extraSelections().size() == 1, "Hovered result line must be highlighted");
+                            QEvent leave(QEvent::Leave);
+                            QApplication::sendEvent(output->viewport(), &leave);
+                            check(output->extraSelections().isEmpty(), "Hover highlight must clear on leave");
+                            const auto rowsBefore = window.rows().size();
+                            panel->addSingleResult(0);
+                            check(window.rows().size() == rowsBefore + 1, "Add-only-this must add exactly one row");
+                        }
                         panel->hide();
                         window.loadPath(emptyWorkspace);
                         window.collapseResults();
@@ -510,8 +613,8 @@ inline void runUiSmoke(MainWindow &window, QApplication &app, const QString &scr
                         window.loadPath(path);
                         check(window.rows().size() == 1 && window.rows().front()->result().has_value(),
                               "Ordinary workspace roundtrip failed");
-                        check(!window.rows().front()->result()->optimalityProven,
-                              "Loaded file must not grant unproven optimality");
+                        check(window.rows().front()->result()->optimalityProven,
+                              "Workspace roundtrip must preserve verified optimality flag");
                         const auto ordinaryText =
                             QString::fromUtf8(CUBE_PROJECT_ROOT) + "/temp/ui-v3-ordinary.txt";
                         window.savePath(ordinaryText, true);
@@ -628,6 +731,90 @@ inline void runUiSmoke(MainWindow &window, QApplication &app, const QString &scr
                             check(data->generate && !data->formula && data->turns <= 21 &&
                                       apply_pattern(data->start, data->moves) == data->terminal,
                                   "Original five-scramble action must contain actual verified generators");
+                        }
+                        {
+                            const std::array<QColor, 7> defaults = {
+                                QColor(255, 255, 255), QColor(238, 0, 0),   QColor(0, 216, 0),
+                                QColor(254, 254, 0),   QColor(255, 161, 0), QColor(0, 0, 242),
+                                QColor(128, 128, 128)};
+                            check(window.canvas()->colors() == defaults,
+                                  "Legacy WCA scrambles must preserve user palette");
+                        }
+                        // Delete key inside formulaInput must NOT delete a selected ResultRow.
+                        {
+                            const auto beforeCount = window.rows().size();
+                            window.rows().front()->setSelected(true);
+                            auto *input = window.findChild<QLineEdit *>("formulaInput");
+                            input->setText("R U");
+                            input->setFocus(Qt::MouseFocusReason);
+                            input->setCursorPosition(0);
+                            QCoreApplication::processEvents();
+                            QKeyEvent delKey(QEvent::KeyPress, Qt::Key_Delete, Qt::NoModifier);
+                            QApplication::sendEvent(input, &delKey);
+                            check(window.rows().size() == beforeCount,
+                                  "Delete key inside formulaInput must not delete selected result rows");
+                            input->clear();
+                            window.setFocus();
+                        }
+                        // Editor Undo / Redo buttons.
+                        {
+                            window.restore(pattern_from_cube(CubeState{}));
+                            auto *undoBtn = window.findChild<QToolButton *>("undoButton");
+                            auto *redoBtn = window.findChild<QToolButton *>("redoButton");
+                            check(undoBtn && redoBtn, "Undo/Redo buttons missing");
+                            window.applyFormula("R U");
+                            const auto afterMoves = window.rawFacelets();
+                            check(undoBtn->isEnabled(), "Undo button must enable after applyFormula");
+                            undoBtn->click();
+                            check(window.rawFacelets() == format_facelets(solved_facelets()),
+                                  "Undo button did not restore previous editor state");
+                            check(redoBtn->isEnabled(), "Redo button must enable after Undo");
+                            redoBtn->click();
+                            check(window.rawFacelets() == afterMoves,
+                                  "Redo button did not reapply undone editor state");
+                        }
+                        // Batch symmetry tools: expandFirstCube & addAllNonisomorphicInverses & symmetry info.
+                        {
+                            window.loadPath(emptyWorkspace);
+                            window.collapseResults();
+                            const auto asym = pattern_from_cube(
+                                cube::apply(CubeState{}, parse_moves("R U F' L2 D")));
+                            auto *asymRow = window.addOrdinary(asym, false);
+                            asymRow->setSelected(true);
+                            auto *symInfoAction = [&]() -> QAction * {
+                                for (auto *a : window.findChildren<QAction *>())
+                                    if (a->text() == "标注选中魔方对称信息")
+                                        return a;
+                                return nullptr;
+                            }();
+                            check(symInfoAction != nullptr, "Add Symmetry Info action missing");
+                            symInfoAction->trigger();
+                            check(asymRow->patternName().contains("[S"),
+                                  "Add Symmetry Info did not annotate pattern name");
+                            auto *invAction = window.findChild<QAction *>("addAllInversesAction");
+                            check(invAction != nullptr, "Add All Nonisomorphic Inverses action missing");
+                            const auto preInvCount = window.rows().size();
+                            invAction->trigger();
+                            if (!is_isomorphic(completeCube(asym).cubies,
+                                               cube::inverse(completeCube(asym).cubies), false)) {
+                                check(window.rows().size() == preInvCount + 1,
+                                      "Add All Nonisomorphic Inverses must add non-self-isomorphic inverse");
+                            }
+                            auto *expandAction = window.findChild<QAction *>("expandFirstAction");
+                            check(expandAction != nullptr, "Expand First Cube action missing");
+                            expandAction->trigger();
+                            check(window.rows().size() > preInvCount + 1,
+                                  "Expand First Cube did not add symmetric conjugates");
+                        }
+                        // Open Pattern Editor dialog and close cleanly.
+                        {
+                            auto *patAction = window.findChild<QAction *>("patternEditorMenuAction");
+                            patAction->trigger();
+                            QCoreApplication::processEvents();
+                            auto *patDlg = window.findChild<QDialog *>("patternEditorDialog");
+                            check(patDlg && patDlg->isVisible(), "PatternEditorDialog did not open");
+                            patDlg->close();
+                            QCoreApplication::processEvents();
                         }
                         // Verify 4 new UX upgrades: synced help language, synced result-row views,
                         // spaceless/R'2 formula parsing, and customizable shortcuts.

@@ -202,7 +202,7 @@ int main(int argc, char **argv) {
             }
         applyAppTheme(application, false);
 
-        // Test all frames: the inverse formula must still solve physical input.
+        // Test all frames: the inverse formula & symmetry conjugations must still solve physical input.
         for (int frame = 0; frame < 24; ++frame) {
             CubeState solved;
             solved.frame = static_cast<std::uint8_t>(frame);
@@ -214,6 +214,16 @@ int main(int argc, char **argv) {
             const auto data = framed.result();
             check(data && is_solved(cube::apply(completeCube(framed.input()), data->moves)),
                   "inverse formula verified across all 24 physical frames");
+            for (int sym : {static_cast<int>(SymmetryGen::U4), static_cast<int>(SymmetryGen::URF3),
+                            static_cast<int>(SymmetryGen::F2), static_cast<int>(SymmetryGen::LR2)}) {
+                ResultRow symRow(p, false);
+                symRow.restoreResult(stored(p, format_moves(cube::inverse(scramble)), true));
+                symRow.conjugateInput(sym);
+                const auto sdata = symRow.result();
+                check(sdata && sdata->optimalityProven &&
+                          is_solved(cube::apply(completeCube(symRow.input()), sdata->moves)),
+                      "conjugateInput failed to verify solution across frames/symmetries");
+            }
         }
 
         const auto hard = pattern_from_cube(

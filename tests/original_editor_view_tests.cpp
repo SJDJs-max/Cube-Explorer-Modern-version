@@ -36,8 +36,11 @@ int main(int argc, char **argv) {
         auto *caption = editor.findChild<QLabel *>("brushCaption");
         auto *autoFix = editor.findChild<QCheckBox *>("autoFix");
         auto *viewBar = editor.findChild<QFrame *>("viewSegment");
+        auto *undoBtn = editor.findChild<QToolButton *>("undoButton");
+        auto *redoBtn = editor.findChild<QToolButton *>("redoButton");
         auto *resetCam = editor.findChild<QToolButton *>("resetCameraButton");
-        require(swatch && caption && autoFix && viewBar && resetCam, "Editor embedded controls must be present");
+        require(swatch && caption && autoFix && viewBar && undoBtn && redoBtn && resetCam,
+                "Editor embedded controls must be present");
 
         bool rejectedSideBySide = false;
         try {
@@ -69,7 +72,9 @@ int main(int argc, char **argv) {
                 require(!polygon.intersects(QPolygonF(QRectF(swatch->geometry()))) &&
                             !polygon.intersects(QPolygonF(QRectF(caption->geometry()))) &&
                             !polygon.intersects(QPolygonF(QRectF(autoFix->geometry()))) &&
-                            !polygon.intersects(QPolygonF(QRectF(viewBar->geometry()))),
+                            !polygon.intersects(QPolygonF(QRectF(viewBar->geometry()))) &&
+                            !polygon.intersects(QPolygonF(QRectF(undoBtn->geometry()))) &&
+                            !polygon.intersects(QPolygonF(QRectF(redoBtn->geometry()))),
                         "Embedded controls must never cover a sticker");
             }
         }
@@ -99,10 +104,10 @@ int main(int argc, char **argv) {
         // Verify bilingual switching on embedded labels
         setUiEnglish(true);
         editor.retranslateUi();
-        require(autoFix->text() == "Auto-Fix" && caption->text() == "Brush", "English labels did not apply");
+        require(autoFix->text() == "Auto-Fix" && caption->text().startsWith("Brush · "), "English labels did not apply");
         setUiEnglish(false);
         editor.retranslateUi();
-        require(autoFix->text() == "自动修正" && caption->text() == "画笔", "Chinese labels did not restore");
+        require(autoFix->text() == "自动修正" && caption->text().startsWith("画笔 · "), "Chinese labels did not restore");
 
         const std::array<QColor, 7> colors = {QColor(254, 254, 0), QColor(0, 216, 0),   QColor(238, 0, 0),
                                               QColor(255, 255, 255), QColor(0, 0, 242), QColor(255, 161, 0),
@@ -142,7 +147,9 @@ int main(int argc, char **argv) {
                         require(!polygon.intersects(QPolygonF(QRectF(swatch->geometry()))) &&
                                     !polygon.intersects(QPolygonF(QRectF(caption->geometry()))) &&
                                     !polygon.intersects(QPolygonF(QRectF(autoFix->geometry()))) &&
-                                    !polygon.intersects(QPolygonF(QRectF(viewBar->geometry()))),
+                                    !polygon.intersects(QPolygonF(QRectF(viewBar->geometry()))) &&
+                                    !polygon.intersects(QPolygonF(QRectF(undoBtn->geometry()))) &&
+                                    !polygon.intersects(QPolygonF(QRectF(redoBtn->geometry()))),
                                 "Embedded control overlaps a visible sticker");
                     }
                 }

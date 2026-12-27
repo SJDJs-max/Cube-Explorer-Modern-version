@@ -15,6 +15,8 @@ struct OptimalOptions {
     // For the original result-row "next" action. Canonical format_moves strings
     // already returned for this same input. Exclusion never proves optimality.
     std::vector<std::string> excluded_solutions;
+    // Maximum worker threads for this search (0 = automatic hardware/profile budget).
+    int max_threads = 0;
 };
 
 enum class OptimalStop { found, time_limit, node_limit, cancelled, depth_limit, invalid_input };

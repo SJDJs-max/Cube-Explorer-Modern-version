@@ -2,6 +2,7 @@
 // Search.pas:175-686 and OptSearch.pas. GPL-3.0; original source remains read-only.
 #include "cube/optimal.hpp"
 #include "cube/runtime_config.hpp"
+#include "cube/symmetry.hpp"
 
 #include <algorithm>
 #include <array>
@@ -326,6 +327,27 @@ inline std::array<int, 3> axis_order(const Cursors& c) noexcept {
     return {a0, a1, a2};
 }
 
+inline bool is_canonical_under(int move_index, std::uint64_t stab_mask) noexcept {
+    std::uint64_t rem = stab_mask & ~std::uint64_t{1};
+    while (rem) {
+        const int s = std::countr_zero(rem);
+        rem &= (rem - 1);
+        if (conjugate_outer_move(move_index, s) < move_index) return false;
+    }
+    return true;
+}
+
+inline std::uint64_t refine_stabilizer(int move_index, std::uint64_t stab_mask) noexcept {
+    std::uint64_t out = 1;
+    std::uint64_t rem = stab_mask & ~std::uint64_t{1};
+    while (rem) {
+        const int s = std::countr_zero(rem);
+        rem &= (rem - 1);
+        if (conjugate_outer_move(move_index, s) == move_index) out |= (std::uint64_t{1} << s);
+    }
+    return out;
+}
+
 struct Halt { OptimalStop reason; };
 struct WorkerHalt {};
 
@@ -339,6 +361,7 @@ class Search {
     std::unordered_set<std::string> excluded_;
     CubieState search_root_{};
     bool search_inverted_ = false;
+    std::uint64_t root_sym_mask_ = 1;
     std::array<int, 64> path_{};
     int path_len_ = 0;
     int current_depth_ = 0;
@@ -410,7 +433,7 @@ public:
     }
 
     // Coordinate-only serial DFS for shallow depths (< 7) or node-limited searches.
-    bool dfs_serial(const Cursors& cursors, int remaining, int previous_face) {
+    bool dfs_serial(const Cursors& cursors, int remaining, int previous_face, std::uint64_t stab_mask) {
         check_budget();
         ++result.nodes;
         if ((cursors[0].distance | cursors[1].distance | cursors[2].distance) == 0) {
@@ -435,6 +458,7 @@ public:
             if (face == previous_face || (face < 3 && previous_face == face + 3)) continue;
             for (int power = 1; power <= 3; ++power) {
                 const int m = face * 3 + power - 1;
+                if (stab_mask > 1 && !is_canonical_under(m, stab_mask)) continue;
                 if (g1_filter0 && !ax.move_in_g1[a0][m]) continue;
                 if (g1_filter1 && !ax.move_in_g1[a1][m]) continue;
                 if (g1_filter2 && !ax.move_in_g1[a2][m]) continue;
@@ -451,7 +475,8 @@ public:
                 child[a1] = c1;
                 child[a2] = c2;
                 path_[path_len_++] = m;
-                const bool found = dfs_serial(child, next_rem, face);
+                const std::uint64_t next_stab = (stab_mask > 1) ? refine_stabilizer(m, stab_mask) : 1;
+                const bool found = dfs_serial(child, next_rem, face, next_stab);
                 --path_len_;
                 if (found) return true;
             }
@@ -467,6 +492,7 @@ public:
             int prev_face = -1;
             Cursors cursors{};
             std::uint16_t cp = 0;
+            std::uint64_t stab = 1;
             int heuristic = 0;
         };
         const auto& ax = axes();
@@ -492,13 +518,15 @@ public:
 
         // Expand frontier to depth 2 (or 3 for depth >= 13) on main thread (< 0.3 ms).
         std::array<int, 4> cur_prefix{};
-        auto expand = [&](auto&& self, const Cursors& c, std::uint16_t cp, int len, int prev_face) -> void {
+        auto expand = [&](auto&& self, const Cursors& c, std::uint16_t cp, std::uint64_t stab,
+                          int len, int prev_face) -> void {
             if (len >= frontier_depth) return;
             const int rem = depth - len;
             for (int face = 0; face < 6; ++face) {
                 if (face == prev_face || (face < 3 && prev_face == face + 3)) continue;
                 for (int power = 1; power <= 3; ++power) {
                     const int m = face * 3 + power - 1;
+                    if (stab > 1 && !is_canonical_under(m, stab)) continue;
                     Cursors child;
                     for (int a = 0; a < 3; ++a) child[a] = table_.advance_phase1(c[a], ax.moves[a][m]);
                     const int h_axis = bound(child);
@@ -506,9 +534,10 @@ public:
                     const std::uint16_t ncp = corners ? corners->corner_move[cp][m] : 0;
                     const int h_corner = corners ? corners->distance(ncp, child[0].twist) : 0;
                     if (h_corner > rem - 1) continue;
+                    const std::uint64_t nstab = (stab > 1) ? refine_stabilizer(m, stab) : 1;
                     cur_prefix[len] = m;
                     if (len + 1 == frontier_depth) {
-                        tasks.push_back({cur_prefix, frontier_depth, face, child, ncp, std::max(h_axis, h_corner)});
+                        tasks.push_back({cur_prefix, frontier_depth, face, child, ncp, nstab, std::max(h_axis, h_corner)});
                     } else {
                         ++result.nodes;
                         if ((child[0].distance | child[1].distance | child[2].distance) == 0 &&
@@ -516,12 +545,12 @@ public:
                             minimum_goal_depth_ = std::min(minimum_goal_depth_, len + 1);
                             continue;
                         }
-                        self(self, child, ncp, len + 1, face);
+                        self(self, child, ncp, nstab, len + 1, face);
                     }
                 }
             }
         };
-        expand(expand, root, root_cp, 0, -1);
+        expand(expand, root, root_cp, root_sym_mask_, 0, -1);
         if (tasks.empty()) return false;
         std::stable_sort(tasks.begin(), tasks.end(),
                          [](const Task& a, const Task& b) { return a.heuristic < b.heuristic; });
@@ -551,8 +580,11 @@ public:
             }
         };
 
-        const std::size_t max_workers = recommended_worker_count(true);
-        const std::size_t worker_count = std::min<std::size_t>(tasks.size(), max_workers);
+        const std::size_t auto_workers = recommended_worker_count(true);
+        const std::size_t max_workers = options_.max_threads > 0
+            ? std::min<std::size_t>(static_cast<std::size_t>(options_.max_threads), auto_workers)
+            : auto_workers;
+        const std::size_t worker_count = std::min<std::size_t>(tasks.size(), std::max<std::size_t>(1, max_workers));
         {
             std::vector<std::jthread> pool;
             pool.reserve(worker_count);
@@ -586,7 +618,7 @@ public:
                     };
 
                     auto dfs = [&](auto&& self, const Cursors& cursors, std::uint16_t cp,
-                                   int remaining, int previous_face, int len) -> bool {
+                                   std::uint64_t stab, int remaining, int previous_face, int len) -> bool {
                         ++local_nodes;
                         if ((local_nodes & 4095u) == 0) {
                             flush_nodes();
@@ -620,6 +652,7 @@ public:
                             if (face == previous_face || (face < 3 && previous_face == face + 3)) continue;
                             for (int power = 1; power <= 3; ++power) {
                                 const int m = face * 3 + power - 1;
+                                if (stab > 1 && !is_canonical_under(m, stab)) continue;
                                 if (g1_filter0 && !ax.move_in_g1[a0][m]) continue;
                                 if (g1_filter1 && !ax.move_in_g1[a1][m]) continue;
                                 if (g1_filter2 && !ax.move_in_g1[a2][m]) continue;
@@ -674,7 +707,8 @@ public:
                                     child[a2] = c2;
                                 }
                                 local_path[len] = m;
-                                if (self(self, child, ncp, next_rem, face, len + 1)) return true;
+                                const std::uint64_t nstab = (stab > 1) ? refine_stabilizer(m, stab) : 1;
+                                if (self(self, child, ncp, nstab, next_rem, face, len + 1)) return true;
                             }
                         }
                         return false;
@@ -687,7 +721,7 @@ public:
                             if (idx >= tasks.size()) break;
                             const auto& t = tasks[idx];
                             for (int i = 0; i < t.len; ++i) local_path[i] = t.prefix[i];
-                            if (dfs(dfs, t.cursors, t.cp, depth - t.len, t.prev_face, t.len)) break;
+                            if (dfs(dfs, t.cursors, t.cp, t.stab, depth - t.len, t.prev_face, t.len)) break;
                         }
                     } catch (const WorkerHalt&) {
                     } catch (const std::exception& e) {
@@ -715,8 +749,8 @@ public:
     OptimalResult run() {
         const auto validity = validate(input_);
         if (!validity) throw std::invalid_argument(validity.message);
-        if (options_.max_moves < 0 || options_.max_moves > 60 || options_.time_limit.count() < 0)
-            throw std::invalid_argument("Optimal limits require max_moves 0..60 and nonnegative time");
+        if (options_.max_moves < 0 || options_.max_moves > 60 || options_.time_limit.count() < 0 || options_.max_threads < 0)
+            throw std::invalid_argument("Optimal limits require max_moves 0..60, nonnegative time and nonnegative max_threads");
         for (const auto& word : options_.excluded_solutions)
             excluded_.insert(format_moves(parse_moves(word)));
         if (options_.initial_solution) {
@@ -739,10 +773,12 @@ public:
             const int inv_sum = inv_cursors[0].distance + inv_cursors[1].distance + inv_cursors[2].distance;
             search_inverted_ = excluded_.empty() && (inv_bound > fwd_bound || (inv_bound == fwd_bound && inv_sum > fwd_sum));
             search_root_ = search_inverted_ ? inv_cubies : input_.cubies;
+            // Symmetry pruning must stay disabled when finding alternative solutions (excluded_ non-empty)
+            // so symmetric equivalent variants remain reachable.
+            root_sym_mask_ = excluded_.empty() ? symmetry_mask(search_root_) : std::uint64_t{1};
             const Cursors start_cursors = search_inverted_ ? inv_cursors : fwd_cursors;
             const auto root_cp = static_cast<std::uint16_t>(corner_perm_coord(search_root_.cp));
 
-            const unsigned hw = std::thread::hardware_concurrency();
             const CornerTable* corners = nullptr;
             for (current_depth_ = result.lower_bound; current_depth_ <= options_.max_moves; ++current_depth_) {
                 check_budget(true);
@@ -758,9 +794,9 @@ public:
                     check_budget(true);
                 }
                 path_len_ = 0;
-                const bool found = (hw >= 2 && current_depth_ >= 7 && options_.node_limit == 0)
+                const bool found = (current_depth_ >= 7 && options_.node_limit == 0)
                                        ? run_depth_parallel(start_cursors, root_cp, current_depth_, corners)
-                                       : dfs_serial(start_cursors, current_depth_, -1);
+                                       : dfs_serial(start_cursors, current_depth_, -1, root_sym_mask_);
                 if (found) {
                     result.stop_reason = OptimalStop::found;
                     result.elapsed = elapsed();

@@ -7,8 +7,10 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 Corner = Annotated[int, Field(ge=-1, le=7, strict=True)]
 Edge = Annotated[int, Field(ge=-1, le=11, strict=True)]
-CornerOrientation = Annotated[int, Field(ge=-1, le=2, strict=True)]
-EdgeOrientation = Annotated[int, Field(ge=-1, le=1, strict=True)]
+# 0..2 / 0..1: orientation. On an anonymous cubie (cp/ep = -1), values >= 3 / >= 2
+# are colored orientation markers: base * (1 + color) + slot (color 0..5 = URFDLB).
+CornerOrientation = Annotated[int, Field(ge=-1, le=20, strict=True)]
+EdgeOrientation = Annotated[int, Field(ge=-1, le=13, strict=True)]
 CenterOrientation = Annotated[int, Field(ge=-1, le=3, strict=True)]
 CenterArray = Annotated[list[CenterOrientation], Field(min_length=6, max_length=6)]
 MoveToken = Annotated[str, Field(pattern=r"^[URFDLBurfdlbMESxyz](2|')?$")]
@@ -21,6 +23,8 @@ class CubePattern(BaseModel):
     Corners: URF,UFL,ULB,UBR,DFR,DLF,DBL,DRB.
     Edges: UR,UF,UL,UB,DR,DF,DL,DB,FR,FL,BL,BR.
     Center orientation order: U,R,F,D,L,B. Frame is the native orientation ID.
+    An anonymous cubie may carry a colored orientation marker in co/eo:
+    base * (1 + color) + slot, i.e. the sticker in that slot shows that color.
     """
     model_config = ConfigDict(extra="forbid")
     cp: Annotated[list[Corner], Field(min_length=8, max_length=8)]
@@ -36,7 +40,10 @@ class SearchSpec(BaseModel):
 
     Exactly one of scramble, facelets or pattern is required. An empty scramble
     is a solved cube. Facelets use URFDLB face order (54 symbols); '?' expresses
-    an unknown sticker in formula mode. Rotations cost zero turns and are counted
+    an unknown sticker in formula mode, lowercase ignores a cubie's orientation,
+    '@' marks orientation only, and a digit 0-5 on the single known sticker of a
+    cubie means that sticker shows color URFDLB[digit] (cubie otherwise unknown).
+    Rotations cost zero turns and are counted
     separately. Explicit options are forwarded unchanged; unspecified defaults
     are selected and reported by the native engine.
     """
@@ -58,7 +65,7 @@ class SearchSpec(BaseModel):
     max_results: Nonnegative | None = Field(default=None, description="Formula result limit; default 0 means unlimited.")
     time_limit_ms: Nonnegative | None = Field(default=None, description="Native search time budget; formula mode includes PDB preparation, ordinary modes exclude shared-table loading. 0 means unlimited.")
     node_limit: Nonnegative | None = Field(default=None, description="Native node budget; 0 means unlimited.")
-    modulo_u: bool | None = Field(default=None, description="Formula mode: accept goals differing only by U/U2/U'.")
+    modulo_u: bool | None = Field(default=None, description="Formula mode: accept goals differing only by a final U/U2/U' of the face physically on U in the input orientation (opposite the bottom color).")
     remove_u_symmetric_prefix: bool | None = None
     reject_alternating_triples: bool | None = None
     deduplicate_commuting: bool | None = None

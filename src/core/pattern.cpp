@@ -39,28 +39,66 @@ struct Control {
     }
 };
 
+// Color of the sticker in `slot` of a position holding cubie `id` with
+// orientation `ori` (both concrete).
+template <std::size_t N, std::size_t W>
+int sticker_color(const std::array<std::array<int, W>, N>& facelets, int id, int ori, int slot) noexcept {
+    constexpr int base = static_cast<int>(W);
+    return facelets[id][(slot - ori + base) % base] / 9;
+}
+
+// Colored markers compare only with a concrete cubie (identity and
+// orientation known); against any other wildcard they are unobserved.
+template <std::size_t N, std::size_t W>
+bool marker_compatible(const std::array<std::array<int, W>, N>& facelets, int marker, int id, int ori) noexcept {
+    constexpr int base = static_cast<int>(W);
+    if (id < 0 || ori < 0 || ori >= base) return true;
+    return sticker_color(facelets, id, ori, marker_slot(marker, base)) == marker_color(marker, base);
+}
+
 bool matches(const PatternState& actual, const PatternState& wanted) {
     // Used with one concrete side. A wildcard on either side is unobserved.
     auto equal = [](const auto& a, const auto& b) {
         for (std::size_t i = 0; i < a.size(); ++i) if (a[i] >= 0 && b[i] >= 0 && a[i] != b[i]) return false;
         return true;
     };
-    return equal(actual.cp, wanted.cp) && equal(actual.co, wanted.co) &&
-        equal(actual.ep, wanted.ep) && equal(actual.eo, wanted.eo) && equal(actual.center_ori, wanted.center_ori);
+    auto pieces = [](const auto& facelets, const auto& aid, const auto& aori, const auto& wid, const auto& wori, int base) {
+        for (std::size_t i = 0; i < aid.size(); ++i) {
+            if (aid[i] >= 0 && wid[i] >= 0 && aid[i] != wid[i]) return false;
+            const int a = aori[i], w = wori[i];
+            if (a >= base) { if (!marker_compatible(facelets, a, wid[i], w)) return false; }
+            else if (w >= base) { if (!marker_compatible(facelets, w, aid[i], a)) return false; }
+            else if (a >= 0 && w >= 0 && a != w) return false;
+        }
+        return true;
+    };
+    return pieces(corner_facelets, actual.cp, actual.co, wanted.cp, wanted.co, 3) &&
+        pieces(edge_facelets, actual.ep, actual.eo, wanted.ep, wanted.eo, 2) &&
+        equal(actual.center_ori, wanted.center_ori);
 }
 
-PatternState apply_logical_u(const PatternState& p, int power) {
+Face face_of_symbol(char symbol) noexcept {
+    return static_cast<Face>(face_names.find(symbol));
+}
+
+bool is_outer_symbol(char symbol) noexcept {
+    return face_names.find(symbol) != std::string_view::npos;
+}
+
+// Turns logical face `face` of a pattern, keeping its holding frame.
+PatternState apply_face_turn(const PatternState& p, Face face, int power) {
     if (power == 0) return p;
     auto q = p; q.frame = 0;
-    q = apply_pattern(q, Move{'U', static_cast<std::uint8_t>(power)});
+    q = apply_pattern(q, Move{face_names[static_cast<int>(face)], static_cast<std::uint8_t>(power)});
     q.frame = p.frame;
     return q;
 }
 
 std::vector<PatternState> make_goals(const PatternRequest& r) {
     PatternState target = r.direction == PatternDirection::Solve ? pattern_from_cube(CubeState{}, true) : r.pattern;
+    const Face face = modulo_face(r);
     std::vector<PatternState> goals;
-    for (int k = 0; k < (r.modulo_u ? 4 : 1); ++k) goals.push_back(apply_logical_u(target, k));
+    for (int k = 0; k < (r.modulo_u ? 4 : 1); ++k) goals.push_back(apply_face_turn(target, face, k));
     return goals;
 }
 
@@ -78,15 +116,35 @@ int goal_index(const PatternState& state, const std::vector<PatternState>& goals
     return -1;
 }
 
-bool u_conjugation_invariant(const PatternState& pattern, int power) {
-    // U changes no cubie orientations, so its left multiplication is defined
-    // even for an anonymous orientation-only cubie. Identity labels are merely
-    // permuted. This exact comparison is not a test for a monochrome U face.
-    auto p = apply_logical_u(pattern, power);
-    const auto& left = outer_move(Face::U, 4 - power);
-    for (auto& id : p.cp) if (id >= 0) id = static_cast<std::int8_t>(left.cp[id]);
-    for (auto& id : p.ep) if (id >= 0) id = static_cast<std::int8_t>(left.ep[id]);
-    if (p.center_ori[0] >= 0) p.center_ori[0] = static_cast<std::int8_t>((p.center_ori[0] + 4 - power) % 4);
+// True when a first turn `power` of the modulo face F is redundant:
+// F^-k * P * F^k == P (identities relabelled by the left multiplication), so
+// every solution F^k M has the shorter solution M in the same goal orbit.
+bool modulo_conjugation_invariant(const PatternState& pattern, Face face, int power) {
+    auto p = apply_face_turn(pattern, face, power);
+    const auto& left = outer_move(face, 4 - power);
+    const bool corner_twist = std::any_of(left.co.begin(), left.co.end(), [](auto o) { return o != 0; });
+    const bool edge_flip = std::any_of(left.eo.begin(), left.eo.end(), [](auto o) { return o != 0; });
+    const int fixed_a = static_cast<int>(face), fixed_b = (fixed_a + 3) % 6;
+    auto relabel = [&](auto& ids, auto& ori, const auto& left_p, const auto& left_o, bool twists, int base) {
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            if (ids[i] >= 0) {
+                if (ori[i] >= 0) ori[i] = static_cast<std::int8_t>((ori[i] + left_o[ids[i]]) % base);
+                ids[i] = static_cast<std::int8_t>(left_p[ids[i]]);
+                continue;
+            }
+            const int color = marker_color(ori[i], base);
+            // A marker of the turned face (or its opposite) stays on the same
+            // sticker under the relabelling; any other color is undetermined.
+            if (color >= 0 && color != fixed_a && color != fixed_b) return false;
+            // An anonymous plain orientation is only defined if F twists nothing.
+            if (color < 0 && ori[i] >= 0 && twists) return false;
+        }
+        return true;
+    };
+    if (!relabel(p.cp, p.co, left.cp, left.co, corner_twist, 3)) return false;
+    if (!relabel(p.ep, p.eo, left.ep, left.eo, edge_flip, 2)) return false;
+    auto& center = p.center_ori[static_cast<int>(face)];
+    if (center >= 0) center = static_cast<std::int8_t>((center + 4 - power) % 4);
     return p == pattern;
 }
 
@@ -270,7 +328,7 @@ struct InversePieces {
 };
 
 struct Bound {
-    enum class Kind { Center, Orientation, Group };
+    enum class Kind { Center, Orientation, Group, Sticker };
     Kind kind = Kind::Group;
     std::vector<std::uint8_t> distance;
     std::uint8_t orbit_count = 1;
@@ -408,7 +466,7 @@ struct OrientationBound final : Bound {
     std::uint32_t base_index(const PatternState& state, InversePieces&) const override {
         std::uint32_t index = 0;
         for (int i = 0; i < count; ++i) {
-            const int o = corner ? state.co[i] : state.eo[i];
+            const int o = implied_orientation(corner, corner ? state.co[i] : state.eo[i]);
             index = index * radix + (o < 0 ? base : o);
         }
         return index;
@@ -424,17 +482,23 @@ struct OrientationBound final : Bound {
             }
         };
         if (solve) {
-            for (unsigned mask = 0; mask < (1u << count); ++mask) {
-                if (std::popcount(mask) != unknown_count) continue;
-                std::uint32_t i = 0;
-                for (int p = 0; p < count; ++p) i = i * radix + ((mask & (1u << p)) ? base : 0);
-                seed(i);
-            }
+            // Goals are concrete cubes. A modulo face other than U/D twists
+            // or flips the goal orbit, so seed from each goal's orientations.
+            for (const auto& goal : goals)
+                for (unsigned mask = 0; mask < (1u << count); ++mask) {
+                    if (std::popcount(mask) != unknown_count) continue;
+                    std::uint32_t i = 0;
+                    for (int p = 0; p < count; ++p) {
+                        const int o = corner ? goal.co[p] : goal.eo[p];
+                        i = i * radix + static_cast<std::uint32_t>((mask & (1u << p)) || o < 0 ? base : o);
+                    }
+                    seed(i);
+                }
         } else {
             for (const auto& goal : goals) {
                 auto add = [&](auto&& self, int p, std::uint32_t i) -> void {
                     if (p == count) { seed(i); return; }
-                    const int o = corner ? goal.co[p] : goal.eo[p];
+                    const int o = implied_orientation(corner, corner ? goal.co[p] : goal.eo[p]);
                     if (o >= 0) self(self, p + 1, i * radix + o);
                     else for (int k = 0; k < base; ++k) self(self, p + 1, i * radix + k);
                 };
@@ -499,6 +563,171 @@ struct CenterBound final : Bound {
                 for (std::size_t p = 0; p < faces.size(); ++p) next = next * 4 + (old[p] + m.centers[faces[p]]) % 4;
                 const auto nflat = orbit_count == 1 ? next : next * orbit_count + m.from_orbit;
                 if (distance[nflat] == 255) { distance[nflat] = d; queue.push_back(nflat); }
+            }
+        }
+        return true;
+    }
+};
+
+// Colored orientation markers. The coordinate is the set of slots
+// (position * base + slot) holding the tracked stickers of one color: in the
+// solve direction the marked stickers of interchangeable anonymous cubies, in
+// the generate direction the stickers of that color on the four concrete
+// cubies carrying it. Sets are ranked as k-combinations of the 24 slots.
+struct StickerBound final : Bound {
+    bool corner = true;
+    int base = 3, k = 0, color = 0;
+    bool solve = true;
+    std::array<std::uint8_t, 4> pieces{}, piece_sticker{};
+    std::vector<std::uint32_t> seeds;
+
+    static const std::array<std::array<std::uint32_t, 5>, 25>& binomial() {
+        static const auto table = [] {
+            std::array<std::array<std::uint32_t, 5>, 25> c{};
+            for (int n = 0; n <= 24; ++n) {
+                c[n][0] = 1;
+                for (int r = 1; r <= 4 && r <= n; ++r) c[n][r] = c[n - 1][r - 1] + c[n - 1][r];
+            }
+            return c;
+        }();
+        return table;
+    }
+    static std::size_t base_size_for(int k) { return binomial()[24][k]; }
+
+    StickerBound(bool corners, int marker_color_index, int tracked, bool solve_direction, const AbstractMoves& moves)
+        : corner(corners), base(corners ? 3 : 2), k(tracked), color(marker_color_index), solve(solve_direction) {
+        kind = Kind::Sticker;
+        orbit_count = moves.orbit_count;
+        orbit_of_frame = moves.orbit_of_frame;
+        if (!solve) {
+            int t = 0;
+            const int count = corner ? 8 : 12;
+            for (int id = 0; id < count; ++id)
+                for (int j = 0; j < base; ++j)
+                    if ((corner ? corner_facelets[id][j] : edge_facelets[id][j]) / 9 == color) {
+                        pieces[t] = static_cast<std::uint8_t>(id);
+                        piece_sticker[t] = static_cast<std::uint8_t>(j);
+                        ++t;
+                    }
+        }
+        distance.assign(base_size_for(k) * orbit_count, 255);
+    }
+    std::uint32_t rank(std::uint32_t mask) const {
+        std::uint32_t index = 0;
+        for (int i = 0; mask; ++i) {
+            const int bit = std::countr_zero(mask);
+            index += binomial()[bit][i + 1];
+            mask &= mask - 1;
+        }
+        return index;
+    }
+    std::uint32_t unrank(std::uint32_t index) const {
+        std::uint32_t mask = 0;
+        for (int i = k; i >= 1; --i) {
+            int bit = i - 1;
+            while (bit + 1 < 24 && binomial()[bit + 1][i] <= index) ++bit;
+            index -= binomial()[bit][i];
+            mask |= 1u << bit;
+        }
+        return mask;
+    }
+    std::uint32_t step(std::uint32_t mask, const AbstractMove& m) const {
+        std::uint32_t next = 0;
+        while (mask) {
+            const int bit = std::countr_zero(mask);
+            mask &= mask - 1;
+            const int position = bit / base, slot = bit % base;
+            const int dest = corner ? m.corner_dest[position] : m.edge_dest[position];
+            int moved = slot + (corner ? m.corner_ori[position] : m.edge_ori[position]);
+            if (moved >= base) moved -= base;
+            next |= 1u << (dest * base + moved);
+        }
+        return next;
+    }
+    std::uint32_t mask_of(const PatternState& state, InversePieces& inv) const {
+        std::uint32_t mask = 0;
+        if (solve) {
+            const int count = corner ? 8 : 12;
+            for (int p = 0; p < count; ++p) {
+                const int v = corner ? state.co[p] : state.eo[p];
+                if (marker_color(v, base) == color) mask |= 1u << (p * base + marker_slot(v, base));
+            }
+        } else {
+            for (int t = 0; t < k; ++t) {
+                const int position = corner ? inv.corners(state)[pieces[t]] : inv.edges(state)[pieces[t]];
+                const int o = corner ? state.co[position] : state.eo[position];
+                mask |= 1u << (position * base + (piece_sticker[t] + o) % base);
+            }
+        }
+        return mask;
+    }
+    std::uint32_t base_index(const PatternState& state, InversePieces& inv) const override {
+        return rank(mask_of(state, inv));
+    }
+    // Whether a slot set is compatible with a goal (an admissible superset of
+    // the slot sets of all goal states).
+    bool accepts(std::uint32_t mask, const PatternState& goal) const {
+        const int count = corner ? 8 : 12;
+        for (int q = 0; q < count; ++q) {
+            const std::uint32_t at = (mask >> (q * base)) & ((1u << base) - 1u);
+            if (std::popcount(at) > 1) return false;
+            const int id = corner ? goal.cp[q] : goal.ep[q];
+            const int o = corner ? goal.co[q] : goal.eo[q];
+            const int marker = marker_color(o, base);
+            if (marker >= 0) {
+                const bool has = at & (1u << marker_slot(o, base));
+                if ((marker == color) != has) return false;
+                continue;
+            }
+            if (id < 0) {
+                if (solve && at) return false; // A concrete goal never has an anonymous cubie.
+                continue;
+            }
+            bool carries = false;
+            for (int j = 0; j < base; ++j)
+                carries |= (corner ? corner_facelets[id][j] : edge_facelets[id][j]) / 9 == color;
+            if (!carries) { if (at) return false; continue; }
+            if (o < 0) { if (!at) return false; continue; }
+            for (int v = 0; v < base; ++v) {
+                const int shown = (corner ? corner_facelets[id][(v - o + base) % base] : edge_facelets[id][(v - o + base) % base]) / 9;
+                if ((shown == color) != static_cast<bool>(at & (1u << v))) {
+                    // In the solve direction only the k marked stickers are
+                    // tracked: an unmarked sticker of this color may be free.
+                    if (solve && shown == color) continue;
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    void compute_seeds(const std::vector<PatternState>& goals) {
+        seeds.clear();
+        const auto total = static_cast<std::uint32_t>(base_size_for(k));
+        for (const auto& goal : goals)
+            for (std::uint32_t i = 0; i < total; ++i)
+                if (accepts(unrank(i), goal)) seeds.push_back(i);
+        std::sort(seeds.begin(), seeds.end());
+        seeds.erase(std::unique(seeds.begin(), seeds.end()), seeds.end());
+    }
+    template<class ShouldStop>
+    bool build(const AbstractMoves& moves, ShouldStop&& should_stop) {
+        std::vector<std::uint32_t> queue; queue.reserve(distance.size());
+        for (auto seed : seeds)
+            for (std::uint8_t o = 0; o < orbit_count; ++o) {
+                if (!(moves.goal_orbit_mask & (1u << o))) continue;
+                const auto i = seed * orbit_count + o;
+                if (distance[i] == 255) { distance[i] = 0; queue.push_back(i); }
+            }
+        for (std::size_t head = 0; head < queue.size(); ++head) {
+            if ((head & 1023) == 0 && should_stop()) return false;
+            const auto flat = queue[head];
+            const auto o_to = orbit_count == 1 ? std::uint32_t{0} : flat % orbit_count;
+            const auto old = unrank(orbit_count == 1 ? flat : flat / orbit_count);
+            const auto d = static_cast<std::uint8_t>(distance[flat] + 1);
+            for (const auto& m : moves.reverse_from_orbit[o_to]) {
+                const auto next = rank(step(old, m));
+                const auto idx = orbit_count == 1 ? next : next * orbit_count + m.from_orbit;
+                if (distance[idx] == 255) { distance[idx] = d; queue.push_back(idx); }
             }
         }
         return true;
@@ -581,7 +810,8 @@ std::vector<std::shared_ptr<const Bound>> make_bounds(const PatternRequest& r,
         int specified = 0; bool anonymous = false;
         const int count = corner ? 8 : 12;
         for (int i = 0; i < count; ++i) {
-            const int id = corner ? p.cp[i] : p.ep[i], o = corner ? p.co[i] : p.eo[i];
+            const int id = corner ? p.cp[i] : p.ep[i];
+            const int o = implied_orientation(corner, corner ? p.co[i] : p.eo[i]);
             specified += o >= 0; anonymous |= o >= 0 && id < 0;
         }
         if (!anonymous && specified < (corner ? 5 : 6)) continue;
@@ -590,13 +820,44 @@ std::vector<std::shared_ptr<const Bound>> make_bounds(const PatternRequest& r,
         std::string key = (corner ? "cornerori_v2" : "edgeori_v2") + moves.key;
         key += static_cast<char>(r.direction == PatternDirection::Solve);
         key += static_cast<char>(unknown);
-        if (r.direction == PatternDirection::Generate) for (const auto& g : goals)
-            for (int i = 0; i < count; ++i) key += static_cast<char>((corner ? g.co[i] : g.eo[i]) + 1);
+        for (const auto& g : goals)
+            for (int i = 0; i < count; ++i)
+                key += static_cast<char>(implied_orientation(corner, corner ? g.co[i] : g.eo[i]) + 1);
         const bool solve_dir = r.direction == PatternDirection::Solve;
         schedule_job(std::move(key), [corner, unknown, solve_dir, &moves, &goals](const std::function<bool()>& stop) -> std::shared_ptr<const Bound> {
             auto b = std::make_shared<OrientationBound>(corner, unknown, moves);
             return b->build(moves, goals, solve_dir, stop) ? b : nullptr;
         });
+    }
+    // Colored orientation markers: one sticker-set table per color and kind.
+    for (bool corner : {true, false}) {
+        const int base = corner ? 3 : 2, count = corner ? 8 : 12;
+        std::array<int, 6> markers{};
+        auto count_markers = [&](const PatternState& q) {
+            for (int i = 0; i < count; ++i) {
+                const int c = marker_color(corner ? q.co[i] : q.eo[i], base);
+                if (c >= 0) ++markers[c];
+            }
+        };
+        const bool solve_dir = r.direction == PatternDirection::Solve;
+        count_markers(p);
+        for (int color = 0; color < 6; ++color) {
+            if (!markers[color]) continue;
+            // Solve: the marked stickers; generate: all four stickers of the color.
+            const int tracked = solve_dir ? std::min(markers[color], 4) : 4;
+            const auto& moves = select_moves(StickerBound::base_size_for(tracked));
+            auto proto = std::make_shared<StickerBound>(corner, color, tracked, solve_dir, moves);
+            proto->compute_seeds(goals);
+            std::string key = "sticker_v1" + moves.key;
+            key += static_cast<char>(corner);
+            key += static_cast<char>(color);
+            key += static_cast<char>(tracked);
+            key += static_cast<char>(solve_dir);
+            for (auto seed : proto->seeds) append_number(key, seed);
+            schedule_job(std::move(key), [proto, &moves](const std::function<bool()>& stop) -> std::shared_ptr<const Bound> {
+                return proto->build(moves, stop) ? proto : nullptr;
+            });
+        }
     }
     auto group = [&](std::vector<GroupToken> c, std::vector<GroupToken> e, std::size_t orbit_limit = 0) {
         if (c.empty() && e.empty()) return;
@@ -970,6 +1231,18 @@ struct FastCursorTable {
                 direct.push_back(std::move(dc));
                 continue;
             }
+            if (b->kind == Bound::Kind::Sticker && base_size <= 45000 && direct.size() < 8) {
+                const auto* sb = static_cast<const StickerBound*>(b.get());
+                Direct dc{sb, sb->distance.data(), sb->orbit_count, sb->orbit_of_frame, {}};
+                dc.next_base.resize(base_size * num_effects);
+                for (std::size_t s = 0; s < base_size; ++s) {
+                    const auto mask = sb->unrank(static_cast<std::uint32_t>(s));
+                    for (std::uint32_t e = 0; e < num_effects; ++e)
+                        dc.next_base[s * num_effects + e] = static_cast<std::uint16_t>(sb->rank(sb->step(mask, fwd_abs[e])));
+                }
+                direct.push_back(std::move(dc));
+                continue;
+            }
             if (b->kind == Bound::Kind::Group) {
                 const auto* gb = static_cast<const GroupBound*>(b.get());
                 if (base_size <= 45000 && direct.size() < 8) {
@@ -1064,11 +1337,20 @@ struct Search {
     std::vector<Move> path, paid_moves;
     std::array<bool, 4> redundant_root_u{};
     std::array<bool, 54> allowed{};
+    // Memo key layout: complete state, frame, remaining (4), grammar context
+    // (3), root flag, rotation budget, then one byte per constrained symbol.
+    static constexpr std::size_t kMemoMaxConstrainedSymbols = 8;
+    static constexpr std::size_t kMemoKeyBytes =
+        std::tuple_size_v<decltype(PatternState::cp)> + std::tuple_size_v<decltype(PatternState::co)> +
+        std::tuple_size_v<decltype(PatternState::ep)> + std::tuple_size_v<decltype(PatternState::eo)> +
+        std::tuple_size_v<decltype(PatternState::center_ori)> + 1 + 4 + 3 + 1 + 1 + kMemoMaxConstrainedSymbols;
     struct DeadEntry {
         std::uint64_t hash = 0;
         std::array<std::uint8_t, 64> key{};
         bool occupied = false;
     };
+    static_assert(kMemoKeyBytes <= std::tuple_size_v<decltype(DeadEntry::key)>,
+                  "Dead-end memo key no longer fits; enlarge DeadEntry::key or disable memoization for the new fields.");
     std::vector<DeadEntry> dead_ends;
     bool quotient_rotations = false;
     std::vector<MoveTransform> canonical_effects;
@@ -1079,14 +1361,15 @@ struct Search {
     std::array<int, 18> used_symbols{};
     bool can_memoize = false;
     Face target_d_ = Face::D;
+    Face modulo_face_ = Face::U;
     WorkerContext* worker_ = nullptr;
 
     Search(const PatternRequest& r, PatternReport& result, Control& ctl, const std::vector<PatternState>& targets)
         : request(r), report(result), control(ctl), goals(targets),
-          target_d_(logical_face(r.pattern.frame, Face::D)) {
+          target_d_(logical_face(r.pattern.frame, Face::D)), modulo_face_(modulo_face(r)) {
         for (std::uint8_t s = 0; s < 18; ++s)
             if (r.max_symbol_uses[s] >= 0) constrained_symbols.push_back(s);
-        can_memoize = r.memoize_dead_ends && constrained_symbols.size() <= 8;
+        can_memoize = r.memoize_dead_ends && constrained_symbols.size() <= kMemoMaxConstrainedSymbols;
         if (can_memoize) dead_ends.resize(1u << 18);
     }
 
@@ -1098,8 +1381,15 @@ struct Search {
           paid_moves(proto.paid_moves), redundant_root_u(proto.redundant_root_u), allowed(proto.allowed),
           quotient_rotations(proto.quotient_rotations), canonical_effects(proto.canonical_effects),
           prove_minimum(proto.prove_minimum), constrained_symbols(proto.constrained_symbols),
-          can_memoize(proto.can_memoize), target_d_(proto.target_d_), worker_(&worker) {
+          can_memoize(proto.can_memoize), target_d_(proto.target_d_), modulo_face_(proto.modulo_face_),
+          worker_(&worker) {
         if (can_memoize) dead_ends.resize(1u << 16);
+    }
+
+    // A first paid turn of the modulo face that the pattern's symmetry makes redundant.
+    bool redundant_root_turn(Move m, std::uint8_t frame) const noexcept {
+        return redundant_root_u[m.power] && is_outer_symbol(m.symbol) &&
+            logical_face(frame, face_of_symbol(m.symbol)) == modulo_face_;
     }
 
     int match_goal(const PatternState& state) const {
@@ -1118,7 +1408,10 @@ struct Search {
             entry.key[pos++] = static_cast<std::uint8_t>((static_cast<std::uint32_t>(remaining) >> (byte * 8)) & 255);
         if (!quotient && !path.empty() && !path.back().is_rotation()) {
             const auto last = path.back();
-            entry.key[pos] = static_cast<std::uint8_t>(move_names.find(last.symbol) + 1);
+            // The exact last action (symbol and power): the next two actions'
+            // grammar depends on it, e.g. R M2 R' is a banned cancellation
+            // across a commuting layer while R' M2 R' is a legal R2 synthesis.
+            entry.key[pos] = static_cast<std::uint8_t>(move_index(last) + 1);
             for (int k = 1; k <= 3; ++k) if (redundant_same_symbol(Move{last.symbol, static_cast<std::uint8_t>(k)}))
                 entry.key[pos + 1] |= static_cast<std::uint8_t>(1u << k);
             if (path.size() >= 2) {
@@ -1210,17 +1503,13 @@ struct Search {
         PatternState next;
         for (int i = 0; i < 8; ++i) {
             next.cp[i] = state.cp[t.delta.cp[i]];
-            const int o = state.co[t.delta.cp[i]];
-            if (o < 0) next.co[i] = -1;
-            else {
-                const int s = o + t.delta.co[i];
-                next.co[i] = static_cast<std::int8_t>(s >= 3 ? s - 3 : s);
-            }
+            next.co[i] = static_cast<std::int8_t>(advance_orientation(state.co[t.delta.cp[i]], t.delta.co[i], 3));
         }
         for (int i = 0; i < 12; ++i) {
             next.ep[i] = state.ep[t.delta.ep[i]];
             const int o = state.eo[t.delta.ep[i]];
-            next.eo[i] = static_cast<std::int8_t>(o < 0 ? -1 : ((o + t.delta.eo[i]) & 1));
+            // Bit 0 is the slot for plain and colored entries alike.
+            next.eo[i] = static_cast<std::int8_t>(o < 0 ? -1 : (o ^ t.delta.eo[i]));
         }
         for (int i = 0; i < 6; ++i) {
             const int o = state.center_ori[i];
@@ -1237,19 +1526,14 @@ struct Search {
             const auto id = state.cp[t.delta.cp[i]];
             next.cp[i] = id;
             if (id >= 0) inv.cp[id] = static_cast<std::uint8_t>(i);
-            const int o = state.co[t.delta.cp[i]];
-            if (o < 0) next.co[i] = -1;
-            else {
-                const int s = o + t.delta.co[i];
-                next.co[i] = static_cast<std::int8_t>(s >= 3 ? s - 3 : s);
-            }
+            next.co[i] = static_cast<std::int8_t>(advance_orientation(state.co[t.delta.cp[i]], t.delta.co[i], 3));
         }
         for (int i = 0; i < 12; ++i) {
             const auto id = state.ep[t.delta.ep[i]];
             next.ep[i] = id;
             if (id >= 0) inv.ep[id] = static_cast<std::uint8_t>(i);
             const int o = state.eo[t.delta.ep[i]];
-            next.eo[i] = static_cast<std::int8_t>(o < 0 ? -1 : ((o + t.delta.eo[i]) & 1));
+            next.eo[i] = static_cast<std::int8_t>(o < 0 ? -1 : (o ^ t.delta.eo[i]));
         }
         for (int i = 0; i < 6; ++i) {
             const int o = state.center_ori[i];
@@ -1401,7 +1685,7 @@ struct Search {
                     if (!valid_segment || redundant_same_symbol(candidate, move)) continue;
                     if (violates_banned_commuting_triple(candidate, move)) continue;
                     if (request.reject_alternating_triples && violates_alternating_triple(candidate, move)) continue;
-                    if (paid == 0 && move.symbol == 'U' && redundant_root_u[move.power] && logical_face(state.frame, Face::U) == Face::U) continue;
+                    if (paid == 0 && redundant_root_turn(move, state.frame)) continue;
                 }
                 candidate.push_back(move);
                 bool valid = true;
@@ -1490,7 +1774,7 @@ struct Search {
                 if (redundant_same_symbol(m)) continue;
                 if (violates_banned_commuting_triple(path, m)) continue;
                 if (request.reject_alternating_triples && violates_alternating_triple(path, m)) continue;
-                if (turns == 0 && redundant_root_u[m.power] && m.symbol == 'U' && logical_face(oriented.frame, Face::U) == Face::U) continue;
+                if (turns == 0 && redundant_root_turn(m, oriented.frame)) continue;
                 CursorState next_cur;
                 if (!advance_fast_cursors(cursor, transition.effect_id, transition.transform->next_frame, next_rem, next_cur))
                     continue;
@@ -1539,7 +1823,7 @@ struct Search {
                 const auto m = transition.move;
                 if (redundant_same_symbol(rotation.moves, m)) continue;
                 if (request.reject_alternating_triples && violates_alternating_triple(rotation.moves, m)) continue;
-                if (redundant_root_u[m.power] && m.symbol == 'U' && logical_face(oriented.frame, Face::U) == Face::U) continue;
+                if (redundant_root_turn(m, oriented.frame)) continue;
                 CursorState cur1;
                 if (!advance_fast_cursors(root_cursor, transition.effect_id, transition.transform->next_frame, depth - 1, cur1))
                     continue;
@@ -1808,14 +2092,14 @@ struct VerificationGeometry {
                 6 * state.colors[t.source[facelets[1]]] + state.colors[t.source[facelets[2]]]];
             if (piece.id < 0) throw std::logic_error("Independent geometry produced an invalid corner.");
             replay.cp[i] = start.cp[piece.id];
-            replay.co[i] = static_cast<std::int8_t>(start.co[piece.id] < 0 ? -1 : (start.co[piece.id] + piece.orientation) % 3);
+            replay.co[i] = static_cast<std::int8_t>(advance_orientation(start.co[piece.id], piece.orientation, 3));
         }
         for (int i = 0; i < 12; ++i) {
             const auto& facelets = edge_facelets[i];
             const auto piece = edges[6 * state.colors[t.source[facelets[0]]] + state.colors[t.source[facelets[1]]]];
             if (piece.id < 0) throw std::logic_error("Independent geometry produced an invalid edge.");
             replay.ep[i] = start.ep[piece.id];
-            replay.eo[i] = static_cast<std::int8_t>(start.eo[piece.id] < 0 ? -1 : (start.eo[piece.id] + piece.orientation) % 2);
+            replay.eo[i] = static_cast<std::int8_t>(advance_orientation(start.eo[piece.id], piece.orientation, 2));
         }
         for (int i = 0; i < 6; ++i) replay.center_ori[i] = static_cast<std::int8_t>(start.center_ori[i] < 0 ? -1 :
             (start.center_ori[i] + state.center_ori[t.center_source[i]] + t.center_delta[i]) % 4);
@@ -1823,6 +2107,12 @@ struct VerificationGeometry {
     }
 };
 } // namespace
+
+Face modulo_face(const PatternRequest& request) noexcept {
+    if (request.modulo_u_face >= 0 && request.modulo_u_face < 6) return static_cast<Face>(request.modulo_u_face);
+    if (request.pattern.frame >= 24) return Face::U;
+    return logical_face(request.pattern.frame, Face::U);
+}
 
 Validation verify_pattern_solution(const PatternRequest& request, const PatternSolution& solution) {
     if (auto v = validate_pattern(request.pattern); !v) return v;
@@ -1882,8 +2172,9 @@ Validation verify_pattern_solution(const PatternRequest& request, const PatternS
     for (auto move : solution.moves) {
         if (goal_index(replay, goals, request.require_d_on_d, target_d) >= 0) return {false, "Result continues after its first modulo-U goal."};
         if (!move.is_rotation()) {
-            if (!paid && move.symbol == 'U' && request.modulo_u && request.remove_u_symmetric_prefix &&
-                logical_face(replay.frame, Face::U) == Face::U && u_conjugation_invariant(request.pattern, move.power))
+            if (!paid && is_outer_symbol(move.symbol) && request.modulo_u && request.remove_u_symmetric_prefix &&
+                logical_face(replay.frame, face_of_symbol(move.symbol)) == modulo_face(request) &&
+                modulo_conjugation_invariant(request.pattern, modulo_face(request), move.power))
                 return {false, "Result has a redundant U-symmetric prefix."};
             paid = true;
         }
@@ -1991,7 +2282,8 @@ PatternReport enumerate_pattern(const PatternRequest& request, PatternSolutionCa
             }
         }
         if (request.modulo_u && request.remove_u_symmetric_prefix) {
-            for (int k = 1; k <= 3; ++k) search.redundant_root_u[k] = u_conjugation_invariant(request.pattern, k);
+            for (int k = 1; k <= 3; ++k)
+                search.redundant_root_u[k] = modulo_conjugation_invariant(request.pattern, search.modulo_face_, k);
             report.root_u_symmetric = search.redundant_root_u[1];
         }
         control.check(true);

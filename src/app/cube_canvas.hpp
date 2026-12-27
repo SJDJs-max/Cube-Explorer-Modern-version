@@ -27,6 +27,10 @@ public:
     [[nodiscard]] const std::array<QColor, 7>& colors() const noexcept { return colors_; }
     void setEditable(bool editable);
     void setShowFaceLabels(bool show);
+    // Color-blind aid: overlay each colored sticker with the URFDLB letter of
+    // its color (orientation markers included). Never drawn on thumbnails.
+    void setColorLetters(bool show);
+    [[nodiscard]] bool colorLetters() const noexcept { return colorLetters_; }
     // Allows the original FacePaint host to align its overlays to source coordinates.
     // A negative value restores the normal editor/thumbnail margin.
     void setDrawingMargin(double pixels);
@@ -62,7 +66,7 @@ private:
     std::array<std::int8_t, 6> logicalCenters_{};
     std::array<std::int8_t, 6> physicalCenters_{};
     std::array<QColor, 7> colors_;
-    bool compact_ = false, editable_ = true, dark_ = false, labels_ = false;
+    bool compact_ = false, editable_ = true, dark_ = false, labels_ = false, colorLetters_ = false;
     View view_ = View::Classic;
     double drawingMargin_ = -1;
     mutable bool geometryDirty_ = true;

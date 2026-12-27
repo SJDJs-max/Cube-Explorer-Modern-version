@@ -1,7 +1,9 @@
 #include "cube/optimal.hpp"
+#include "cube/symmetry.hpp"
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <filesystem>
 #include <iostream>
@@ -117,6 +119,38 @@ int main() {
         options={};
         auto interrupted=solver.solve(difficult,options,during.get_token(),[&](const auto&){during.request_stop();});
         require(interrupted.stop_reason==cube::OptimalStop::cancelled,"Progress cancellation failed");
+        // Max threads cap (1 and 2) on depth >= 7 must return valid proven optimal solutions.
+        {
+            const auto d7=cube::apply(cube::CubeState{},cube::parse_moves("R U F2 D' L B2 R"));
+            cube::OptimalOptions opt1;opt1.max_moves=7;opt1.max_threads=1;
+            auto r1=solver.solve(d7,opt1);verify(d7,r1);
+            require(r1.optimality_proven && r1.solution.turn_count==7,"max_threads=1 failed depth-7 optimal");
+            cube::OptimalOptions opt2;opt2.max_moves=7;opt2.max_threads=2;
+            auto r2=solver.solve(d7,opt2);verify(d7,r2);
+            require(r2.optimality_proven && r2.solution.turn_count==7,"max_threads=2 failed depth-7 optimal");
+            cube::OptimalOptions bad;bad.max_threads=-1;
+            require(solver.solve(d7,bad).stop_reason==cube::OptimalStop::invalid_input,"Negative max_threads accepted");
+        }
+        // Symmetry pruning on symmetric states (depth < 7 serial and depth >= 7 parallel) + Find-Next safety.
+        {
+            const auto checker=cube::apply(cube::CubeState{},cube::parse_moves("U2 D2 R2 L2 F2 B2"));
+            require(std::popcount(cube::symmetry_mask(checker.cubies))==48,"Checkerboard symmetry count wrong");
+            cube::OptimalOptions opt;opt.max_moves=6;
+            auto c1=solver.solve(checker,opt);verify(checker,c1);
+            require(c1.optimality_proven && c1.solution.turn_count==6,"Checkerboard optimal failed under symmetry pruning");
+            // Excluding first solution must disable symmetry pruning and still find another 6-move variant.
+            opt.excluded_solutions.push_back(cube::format_moves(c1.solution.moves));
+            auto c2=solver.solve(checker,opt);verify(checker,c2);
+            require(c2.optimality_proven && c2.solution.turn_count==6 &&
+                    cube::format_moves(c2.solution.moves)!=opt.excluded_solutions[0],
+                    "Symmetric Find-Next failed to find distinct equal-length solution");
+            // Depth >= 7 symmetric pattern (symmetric under U4/F2/LR2).
+            const auto sym8=cube::apply(cube::CubeState{},cube::parse_moves("R2 L2 U D' F2 B2 U' D"));
+            require(std::popcount(cube::symmetry_mask(sym8.cubies))>1,"Expected symmetric depth<=8 state");
+            cube::OptimalOptions opt8;opt8.max_moves=8;opt8.max_threads=2;
+            auto r8=solver.solve(sym8,opt8);verify(sym8,r8);
+            require(r8.optimality_proven && r8.solution.turn_count<=8,"Parallel symmetry-pruned optimal failed");
+        }
         std::cout<<"PASS optimal search: "<<checks<<" checks, "<<states.size()<<" exhaustive BFS states through depth 4.\n";
         return 0;
     } catch(const std::exception& error) { std::cerr<<"FAIL optimal search: "<<error.what()<<'\n';return 1; }

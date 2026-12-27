@@ -20,7 +20,8 @@ struct CheckResult {
 };
 
 // A raw editing buffer may temporarily contain impossible/half-painted cubies.
-// URFDLB = colors, lowercase = orientation ignored, @ = orientation only, ? = free.
+// URFDLB = colors, lowercase = orientation ignored, @ = orientation only,
+// 0..5 = orientation only with that sticker's color URFDLB[digit], ? = free.
 // submission=false mirrors FaceletCube.Check(facelet,false): preserve new paint.
 // submission=true mirrors Check(facelet,true): clear the offending current paint.
 [[nodiscard]] CheckResult check_facelet(std::string& raw54, int facelet, bool submission = false);

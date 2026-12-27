@@ -12,9 +12,13 @@ bool color(char c) { return face_names.find(c) != std::string_view::npos; }
 bool ignored(char c) { return color(static_cast<char>(std::toupper(static_cast<unsigned char>(c)))) && !color(c); }
 char base(char c) { return static_cast<char>(std::toupper(static_cast<unsigned char>(c))); }
 bool free(char c) { return c == '?' || c == '.'; }
+// Colored orientation marker: the digit is the color index 0..5 (URFDLB).
+bool colored_marker(char c) { return c >= '0' && c <= '5'; }
+// Orientation-only stickers: legacy '@' or a colored marker.
+bool marker(char c) { return c == '@' || colored_marker(c); }
 void check_buffer(const std::string& raw) {
     if(raw.size()!=54) throw std::invalid_argument("Editor state needs 54 facelets.");
-    for(char c:raw) if(!color(c)&&!ignored(c)&&c!='@'&&!free(c)) throw std::invalid_argument("Unknown editor facelet marker.");
+    for(char c:raw) if(!color(c)&&!ignored(c)&&!marker(c)&&!free(c)) throw std::invalid_argument("Unknown editor facelet marker.");
 }
 
 // Original editor indexes colors by the currently displayed centers. The new
@@ -33,6 +37,10 @@ struct LocalColors {
         for(char& c:raw) {
             if(free(c)){c='?';continue;}
             if(c=='@')continue;
+            if(colored_marker(c)) {
+                const int f=static_cast<int>(std::find(physical.begin(),physical.end(),face_names[c-'0'])-physical.begin());
+                c=static_cast<char>('0'+f);continue;
+            }
             const bool lower=ignored(c);
             const int f=static_cast<int>(std::find(physical.begin(),physical.end(),base(c))-physical.begin());
             c=face_names[f];if(lower)c=static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -41,6 +49,7 @@ struct LocalColors {
     }
     std::string restore(std::string raw) const {
         for(char& c:raw) if(c!='?'&&c!='@') {
+            if(colored_marker(c)){c=static_cast<char>('0'+face_names.find(physical[c-'0']));continue;}
             const bool lower=ignored(c);c=physical[face_names.find(base(c))];
             if(lower)c=static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         }
@@ -58,10 +67,10 @@ void check_piece(std::string& raw,int clicked,bool submission,
     const auto& block=blocks[selected];
     if(ignored(raw[clicked])) {
         for(int f:block)if(color(raw[f]))raw[f]=static_cast<char>(std::tolower(static_cast<unsigned char>(raw[f])));
-    } else if(raw[clicked]=='@') {
+    } else if(marker(raw[clicked])) {
         for(int f:block)if(f!=clicked)raw[f]='?';
     } else if(color(raw[clicked])) {
-        for(int f:block)if(ignored(raw[f]))raw[f]=base(raw[f]);else if(raw[f]=='@')raw[f]='?';
+        for(int f:block)if(ignored(raw[f]))raw[f]=base(raw[f]);else if(marker(raw[f]))raw[f]='?';
     }
     const int unknown=static_cast<int>(std::count_if(block.begin(),block.end(),[&](int f){return raw[f]=='?';}));
     const bool complete_corner=Width==3&&unknown==1;
@@ -87,7 +96,7 @@ void check_piece(std::string& raw,int clicked,bool submission,
         for(int shift=0;shift<static_cast<int>(Width);++shift) {
             int matches=0;
             for(int n=0;n<static_cast<int>(Width);++n)
-                if(raw[block[n]]!='?'&&raw[block[n]]!='@'&&base(raw[block[n]])==base(raw[blocks[other][(n+shift)%Width]]))++matches;
+                if(raw[block[n]]!='?'&&!marker(raw[block[n]])&&base(raw[block[n]])==base(raw[blocks[other][(n+shift)%Width]]))++matches;
             if(matches>=2){duplicate=other;break;}
         }
     }
@@ -110,14 +119,27 @@ bool decode(const std::string& raw,const std::array<std::array<int,Width>,Count>
     ids.fill(-1);orientations.fill(-1);
     for(int position=0;position<static_cast<int>(Count);++position) {
         const auto& block=blocks[position];
-        int unknown=0,colored=0,marker=-1;
+        int unknown=0,colored=0,marker_slot=-1;
+        char marker_symbol='?';
         for(int n=0;n<static_cast<int>(Width);++n) {
             if(raw[block[n]]=='?')++unknown;
-            else if(raw[block[n]]=='@')marker=n;
+            else if(marker(raw[block[n]])){marker_slot=n;marker_symbol=raw[block[n]];}
             else ++colored;
         }
         if(unknown>0&&colored>0)return false; // Source defers global fixes for half-painted pieces.
-        if(marker>=0){orientations[position]=marker;continue;}
+        if(marker_slot>=0) {
+            // Kociemba orientation in the normalized (physical) frame: '@' is the
+            // U/D reference itself; a colored marker implies it only for U/D
+            // colors, or for R/L colors on edges. Otherwise it stays unknown.
+            int implied=-1;
+            if(marker_symbol=='@')implied=marker_slot;
+            else {
+                const int local=marker_symbol-'0';
+                if(local==0||local==3)implied=marker_slot;
+                else if(Width==2&&(local==1||local==4))implied=marker_slot^1;
+            }
+            orientations[position]=implied;continue;
+        }
         if(unknown==static_cast<int>(Width))continue;
         for(int id=0;id<static_cast<int>(Count)&&ids[position]<0;++id) {
             for(int orientation=0;orientation<static_cast<int>(Width);++orientation) {
