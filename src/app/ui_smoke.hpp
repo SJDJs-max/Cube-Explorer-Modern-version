@@ -429,6 +429,64 @@ inline void runUiSmoke(MainWindow &window, QApplication &app, const QString &scr
         check(window.pattern() == solved, "Legacy Rs / -1 input was not applied");
         const auto emptyWorkspace = QString::fromUtf8(CUBE_PROJECT_ROOT) + "/temp/ui-v3-empty.cex";
         window.savePath(emptyWorkspace);
+        {
+            const auto testPath = QString::fromUtf8(CUBE_PROJECT_ROOT) + "/temp/ui-v4-policy.cex";
+            const auto ur = pattern_from_cube(cube::apply(CubeState{}, parse_moves("U R")));
+            for (bool generate : {false, true}) {
+                FormulaWindow search(ur, generate, [&](ResultData data) { window.addFormula(std::move(data)); });
+                search.smokeConfigure(ur, 2);
+                search.setModuloU(false);
+                search.startSearch();
+                QElapsedTimer timer;
+                timer.start();
+                while (search.busy() && timer.elapsed() < 5000) QApplication::processEvents();
+                check(!search.busy() && search.resultCount() == 1, "Expected exact UR search");
+                search.addResults();
+                window.savePath(testPath);
+                window.loadPath(testPath);
+                const auto d = window.rows().front()->result().value();
+                check(d.generate == generate && d.search["modulo_u"] == false &&
+                          apply_pattern(d.start, d.moves) == d.terminal, "Workspace search semantics lost");
+                QFile file(testPath);
+                check(file.open(QIODevice::ReadOnly), "Cannot read workspace");
+                auto obj = QJsonDocument::fromJson(file.readAll()).object();
+                file.close();
+                auto records = obj["records"].toArray();
+                auto record = records[0].toObject();
+                record.remove("search");
+                record.remove("residual_u");
+                if (generate) {
+                    auto start = record["start"].toObject();
+                    start["center_ori"] = QJsonArray{-1, -1, -1, -1, -1, -1};
+                    record["start"] = start;
+                }
+                records[0] = record;
+                obj["version"] = 3;
+                obj["records"] = records;
+                check(file.open(QIODevice::WriteOnly), "Cannot write v3 fixture");
+                file.write(QJsonDocument(obj).toJson());
+                file.close();
+                window.loadPath(testPath);
+                check(!window.rows().front()->result()->optimalityProven, "Modified file restored proof flag");
+                window.savePath(testPath);
+                window.loadPath(testPath);
+                check(window.rows().front()->result()->moves == d.moves, "Legacy migration lost formula");
+                window.startReplay(d);
+                window.loadPath(emptyWorkspace);
+                window.replayStep();
+                check(window.pattern() == solved, "Replay crossed workspace boundary");
+            }
+            window.applyFormula("R");
+            bool prompted = false;
+            QTimer::singleShot(0, &window, [&] {
+                if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
+                    prompted = true;
+                    box->reject();
+                }
+            });
+            check(!window.close() && prompted, "Closing an edited cube without results needs a save prompt");
+            window.loadPath(emptyWorkspace);
+        }
         window.collapseResults();
         check(window.rows().empty(), "Formula workflow fixture must have no main-window results");
         auto *panel = window.openFormula(solved, false);

@@ -44,4 +44,11 @@ if(BUILD_TESTING)
     set_tests_properties(original_editor_view_tests formula_window_tests result_row_interaction_tests PROPERTIES
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    if(WIN32 AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.22)
+        # Direct CTest runs need the same Qt runtime as the build script.
+        get_filename_component(compiler_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
+        set_tests_properties(cube_canvas_tests original_editor_view_tests formula_window_tests result_row_interaction_tests
+            PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:${compiler_bin};PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_QPA_PLATFORM_PLUGIN_PATH=set:$<TARGET_FILE_DIR:Qt6::Core>/../plugins/platforms;QT_FATAL_ERROR_DIALOG=set:0")
+    endif()
 endif()

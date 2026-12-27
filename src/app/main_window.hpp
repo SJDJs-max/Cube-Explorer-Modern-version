@@ -6,6 +6,7 @@
 #include "result_row.hpp"
 #include "cube/symmetry.hpp"
 #include "formula_window.hpp"
+#include "formula_settings.hpp"
 #include "original_editor_view.hpp"
 #include "mode_choice.hpp"
 #include "pattern_editor_dialog.hpp"
@@ -163,12 +164,13 @@ class MainWindow final : public QMainWindow {
     std::set<ResultRow *> autoAttempted_;
     std::map<ResultRow *, int> autoLengths_;
     std::size_t autoIndex_ = 0;
-    struct QueuedGenerator {
+    struct QueuedSearch {
         ResultRow *row = nullptr;
         TwoPhaseOptions options{};
+        bool optimal = false;
     };
-    std::deque<QueuedGenerator> generatorQueue_;
-    bool pumpingGenerators_ = false;
+    std::deque<QueuedSearch> searchQueue_;
+    bool pumpingSearches_ = false;
     QPrinter printer_;
     static QString settingsFile() {
         const auto path = QApplication::instance()->property("testMode").toBool()
@@ -209,7 +211,7 @@ class MainWindow final : public QMainWindow {
         updateUndoRedoUi();
     }
     void applyEditorSnapshot(const EditorSnapshot &snap) {
-        replayTimer_.stop();
+        stopReplay();
         raw_ = snap.raw;
         centers_ = snap.centers;
         rememberedCenters_ = snap.remembered;
@@ -294,7 +296,7 @@ class MainWindow final : public QMainWindow {
             ++running;
         runningSearches_ = running;
         updateStatusHint();
-        pumpGenerators();
+        pumpSearches();
     }
     // Idle status line: a short summary, or the one rule for the held modifier.
     QString statusHintText(Qt::KeyboardModifiers modifiers) const {
@@ -314,19 +316,29 @@ class MainWindow final : public QMainWindow {
                                      ? trUi("%1 个搜索正在运行", "%1 search(es) running").arg(runningSearches_)
                                      : statusHintText(QGuiApplication::queryKeyboardModifiers()));
     }
-    void pumpGenerators() {
-        if (closing_ || pumpingGenerators_)
+    void queueSearch(ResultRow *row) {
+        std::erase_if(searchQueue_, [row](const auto &j) { return j.row == row; });
+        searchQueue_.push_back({row, twoPhase_, row->wantsOptimal()});
+        pumpSearches();
+    }
+    void pumpSearches() {
+        if (closing_ || loading_ || pumpingSearches_ || searchQueue_.empty())
             return;
-        pumpingGenerators_ = true;
-        auto guard = qScopeGuard([this] { pumpingGenerators_ = false; });
+        pumpingSearches_ = true;
+        auto guard = qScopeGuard([this] { pumpingSearches_ = false; });
         int running =
             static_cast<int>(std::count_if(rows_.begin(), rows_.end(), [](auto *r) { return r->busy(); }));
-        while (!generatorQueue_.empty() && running < maxThreads_) {
-            const auto job = generatorQueue_.front();
-            generatorQueue_.pop_front();
+        while (!searchQueue_.empty() && running < maxThreads_) {
+            const auto job = searchQueue_.front();
+            searchQueue_.pop_front();
             if (std::find(rows_.begin(), rows_.end(), job.row) == rows_.end() || job.row->busy())
                 continue;
-            job.row->start(job.options, optimal_);
+            auto options = optimal_;
+            if (job.optimal && running + searchQueue_.size() > 0)
+                options.max_threads = std::max(1, int(recommended_worker_count(true)) /
+                    std::min(maxThreads_, running + 1 + int(searchQueue_.size())));
+            job.row->setOptimal(job.optimal);
+            job.row->start(job.options, options);
             ++running;
         }
     }
@@ -850,6 +862,7 @@ class MainWindow final : public QMainWindow {
         changeAppearance(dark_);
     }
     void centersDialog() {
+        stopReplay();
         QDialog dialog(this);
         dialog.setWindowTitle("编辑中心方向");
         auto *layout = new QVBoxLayout(&dialog);
@@ -876,7 +889,7 @@ class MainWindow final : public QMainWindow {
     }
     void chooseMode(bool generate) {
         try {
-            replayTimer_.stop();
+            stopReplay();
             const auto fixed = editor::check_all(raw_);
             refresh();
             if (!fixed.accepted) {
@@ -892,7 +905,7 @@ class MainWindow final : public QMainWindow {
             const auto method = choice.exec();
             if (method == 1) {
                 auto *row = addOrdinary(p, generate);
-                row->start(twoPhase_, optimal_);
+                queueSearch(row);
             } else if (method == 2)
                 openFormula(p, generate);
         } catch (const std::exception &e) {
@@ -941,7 +954,7 @@ class MainWindow final : public QMainWindow {
         row->onBackgroundContext = [this](QPoint position) { backgroundMenu(position); };
         row->onLoad = [this](PatternState p) { restore(p); };
         row->onReplay = [this](ResultData r) { startReplay(std::move(r)); };
-        row->onRun = [this, row] { row->start(twoPhase_, optimal_); };
+        row->onRun = [this, row] { queueSearch(row); };
         connect(row->findChild<QLineEdit *>(), &QLineEdit::textEdited, this, [this] { dirty_ = true; });
         row->onBusy = [this] { updateBusy(); };
         row->onFinished = [this, row] {
@@ -999,8 +1012,12 @@ class MainWindow final : public QMainWindow {
                 trUi("主窗口有尚未保存的内容，仍要清空吗？", "Unsaved cubes exist. Clear main window anyway?"),
                 QMessageBox::Yes | QMessageBox::No) != QMessageBox::Yes)
             return;
+        stopReplay();
+        autoRun_ = false;
+        autorunTimer_.stop();
         removeRows([](auto *) { return true; });
-        dirty_ = false;
+        currentFile_.clear();
+        setWindowTitle("untitled - Cube Explorer Modern");
     }
     void rowMenu(ResultRow *row, QPoint point) {
         QMenu menu(this);
@@ -1085,7 +1102,7 @@ class MainWindow final : public QMainWindow {
             auto *row = *it;
             if (predicate(row)) {
                 dirty_ = true;
-                std::erase_if(generatorQueue_, [row](const QueuedGenerator &j) { return j.row == row; });
+                std::erase_if(searchQueue_, [row](const QueuedSearch &j) { return j.row == row; });
                 if (anchor_ == row)
                     anchor_ = nullptr;
                 row->onBusy = {};
@@ -1125,30 +1142,26 @@ class MainWindow final : public QMainWindow {
         }
         const int length = threshold->currentIndex() ? 17 + threshold->currentIndex() : 0;
         const auto eligible = [length](ResultRow *r) {
+            if (!r->selected() || r->isFormula() || r->busy()) return false;
             const auto d = r->result(true);
-            return r->selected() && !r->isFormula() && !r->busy() &&
-                   (!d || (!d->optimalityProven && d->turns > length));
+            return d ? !d->optimalityProven && d->turns > length : length == 0;
         };
         const int eligibleCount = static_cast<int>(std::count_if(rows_.begin(), rows_.end(), eligible));
         if (eligibleCount > 500) {
             warn("一次最多启动 500 个选中魔方的搜索，请减少选择或使用自动运行。");
             return;
         }
-        OptimalOptions batchOpt = optimal_;
-        if (algorithm->currentIndex() == 1 && eligibleCount > 1) {
-            const int totalWorkers = static_cast<int>(recommended_worker_count(true));
-            batchOpt.max_threads = std::max(1, totalWorkers / eligibleCount);
-        }
         for (auto *row : rows_)
             if (eligible(row)) {
-                row->setOptimal(algorithm->currentIndex() == 1);
-                row->start(twoPhase_, batchOpt);
+                std::erase_if(searchQueue_, [row](const auto &j) { return j.row == row; });
+                searchQueue_.push_back({row, twoPhase_, algorithm->currentIndex() == 1});
             }
+        pumpSearches();
     }
     void stopSelected() {
         for (auto *row : rows_)
             if (row->selected()) {
-                std::erase_if(generatorQueue_, [row](const QueuedGenerator &j) { return j.row == row; });
+                std::erase_if(searchQueue_, [row](const QueuedSearch &j) { return j.row == row; });
                 row->stop();
             }
     }
@@ -1166,7 +1179,7 @@ class MainWindow final : public QMainWindow {
             autorunTimer_.stop();
     }
     void autorunTick() {
-        if (!autoRun_ || rows_.empty())
+        if (loading_ || !autoRun_ || rows_.empty() || !searchQueue_.empty())
             return;
         int running = 0;
         for (auto *row : rows_)
@@ -1179,10 +1192,9 @@ class MainWindow final : public QMainWindow {
         }
         for (std::size_t scanned = 0; scanned < rows_.size() && running < maxThreads_; ++scanned) {
             auto *row = rows_[autoIndex_++ % rows_.size()];
+            if (row->isFormula() || row->busy() || autoAttempted_.contains(row)) continue;
             const auto result = row->result(true);
-            if (!row->isFormula() && !row->busy() && !autoAttempted_.contains(row) &&
-                (!result ||
-                 (!result->optimalityProven && (autoOptimal_ || result->turns > twoPhase_.target_moves)))) {
+            if (!result || (!result->optimalityProven && (autoOptimal_ || result->turns > twoPhase_.target_moves))) {
                 autoAttempted_.insert(row);
                 autoLengths_[row] = result ? result->turns : 999;
                 row->setOptimal(autoOptimal_);
@@ -1266,9 +1278,9 @@ class MainWindow final : public QMainWindow {
             auto p = parse_pattern_facelets(raw_);
             p.center_ori.fill(-1);
             auto *row = addOrdinary(p, true);
-            generatorQueue_.push_back({row, wcaOpts});
+            searchQueue_.push_back({row, wcaOpts});
         }
-        pumpGenerators();
+        pumpSearches();
     }
     void solverOptions(bool optimal) {
         QDialog dialog(this);
@@ -1377,6 +1389,7 @@ class MainWindow final : public QMainWindow {
             return false;
         try {
             savePath(path, legacy);
+            if (legacy) return true;
             currentFile_ = path;
             setWindowTitle(QFileInfo(path).fileName() + " - Cube Explorer Modern");
             return true;
@@ -1407,7 +1420,7 @@ class MainWindow final : public QMainWindow {
         if (path.isEmpty())
             return;
         bool append = false;
-        if (!rows_.empty()) {
+        if (!rows_.empty() || dirty_) {
             QMessageBox question(this);
             question.setWindowTitle("加载公式");
             question.setText("主窗口已有魔方，选择替换或追加。");
@@ -1421,7 +1434,8 @@ class MainWindow final : public QMainWindow {
         }
         try {
             loadPath(path, append);
-            currentFile_ = path;
+            if (append) return;
+            currentFile_ = QFileInfo(path).suffix().compare("cex", Qt::CaseInsensitive) == 0 ? path : QString{};
             setWindowTitle(QFileInfo(path).fileName() + " - Cube Explorer Modern");
         } catch (const std::exception &e) {
             warn(friendlyError(e.what()));
@@ -1624,8 +1638,8 @@ class MainWindow final : public QMainWindow {
                 [this](const CubeState &state, bool findGen) {
                     auto *row = addOrdinary(pattern_from_cube(state), true);
                     if (findGen) {
-                        generatorQueue_.push_back({row, twoPhase_});
-                        pumpGenerators();
+                        searchQueue_.push_back({row, twoPhase_});
+                        pumpSearches();
                     }
                 },
                 isoIncludeInverse_, this);
@@ -1723,8 +1737,11 @@ class MainWindow final : public QMainWindow {
             const auto n = QInputDialog::getInt(this, trUi("自动运行线程数", "Autorun Threads"),
                                                 trUi("同时运行的搜索数量", "Concurrent searches"),
                                                 maxThreads_, 1, 16, 1, &ok);
-            if (ok)
+            if (ok) {
                 maxThreads_ = n;
+                preferences_.setValue("Performance/ParallelRows", n);
+                pumpSearches();
+            }
         });
         auto *autoTwo =
             action(runMenu_, "开始二阶段自动运行", "Start Two-Phase Autorun", [this] { autorun(false); });
@@ -1771,6 +1788,7 @@ class MainWindow final : public QMainWindow {
             perfActions_[i]->setCheckable(true);
             perfGroup->addAction(perfActions_[i]);
         }
+        maxThreads_ = std::clamp(preferences_.value("Performance/ParallelRows", 4).toInt(), 1, 16);
         const int savedPerf = std::clamp(preferences_.value("Performance/Profile", 1).toInt(), 0, 2);
         set_performance_profile(static_cast<PerformanceProfile>(savedPerf));
         perfActions_[savedPerf]->setChecked(true);
@@ -1800,6 +1818,7 @@ class MainWindow final : public QMainWindow {
         menuTexts_.push_back({centers, "使用中心方向约束", "Use Center Orientations"});
         centers->setCheckable(true);
         connect(centers, &QAction::toggled, this, [this](bool yes) {
+            stopReplay();
             pushUndoSnapshot();
             if (yes)
                 centers_ = rememberedCenters_;
@@ -1918,6 +1937,13 @@ class MainWindow final : public QMainWindow {
         }
     }
     bool eventFilter(QObject *object, QEvent *event) override {
+        if (loading_) {
+            if (event->type() == QEvent::KeyPress && static_cast<QKeyEvent *>(event)->key() == Qt::Key_Escape)
+                cancelLoad_ = true;
+            if (event->isInputEvent() || event->type() == QEvent::Shortcut ||
+                event->type() == QEvent::ContextMenu || event->type() == QEvent::Drop)
+                return true;
+        }
         if ((event->type() == QEvent::KeyPress || event->type() == QEvent::KeyRelease) &&
             QApplication::activeWindow() == this) {
             const int code = static_cast<QKeyEvent *>(event)->key();
@@ -1987,12 +2013,12 @@ class MainWindow final : public QMainWindow {
             e->ignore();
             return;
         }
-        if (!closing_ && !rows_.empty() && dirty_) {
+        if (!closing_ && dirty_) {
             const auto answer = QMessageBox::question(
                 this, trUi("退出 Cube Explorer", "Exit Cube Explorer"),
                 trUi("是否保存主窗口内容后退出？", "Save main window contents before exiting?"),
                 QMessageBox::Yes | QMessageBox::No | QMessageBox::Cancel);
-            if (answer == QMessageBox::Cancel || (answer == QMessageBox::Yes && !saveFile())) {
+            if (answer != QMessageBox::No && (answer != QMessageBox::Yes || !saveFile())) {
                 e->ignore();
                 return;
             }
@@ -2000,7 +2026,7 @@ class MainWindow final : public QMainWindow {
         closing_ = true;
         autoRun_ = false;
         autorunTimer_.stop();
-        replayTimer_.stop();
+        stopReplay();
         for (auto *r : rows_)
             r->stop();
         if (formulaPanel_)
@@ -2206,6 +2232,19 @@ class MainWindow final : public QMainWindow {
         split_->addWidget(right_);
         left_->hide();
         statusBar()->setSizeGripEnabled(false);
+        if (!qApp->property("testMode").toBool()) {
+            auto *backup = new QTimer(this);
+            connect(backup, &QTimer::timeout, this, [this] {
+                if (!dirty_ || closing_ || loading_ || replayTimer_.isActive() || QApplication::activeModalWidget()) return;
+                try {
+                    savePath(QFileInfo(preferences_.fileName()).absolutePath() + "/autosave.cex", false, true);
+                    preferences_.sync();
+                } catch (const std::exception &e) {
+                    qWarning() << friendlyError(e.what());
+                }
+            });
+            backup->start(120000);
+        }
         connect(&replayTimer_, &QTimer::timeout, this, [this] { replayStep(); });
         connect(&autorunTimer_, &QTimer::timeout, this, [this] { autorunTick(); });
         setupShortcuts();
@@ -2246,7 +2285,7 @@ class MainWindow final : public QMainWindow {
         return p;
     }
     void restore(const PatternState &p, bool recordUndo = false) {
-        replayTimer_.stop();
+        stopReplay();
         if (recordUndo)
             pushUndoSnapshot();
         raw_ = format_pattern_facelets(p);
@@ -2257,7 +2296,7 @@ class MainWindow final : public QMainWindow {
         refresh();
     }
     void editSticker(int index, Qt::MouseButton button, Qt::KeyboardModifiers modifiers) {
-        replayTimer_.stop();
+        stopReplay();
         if (index < 0 || index >= 54)
             return;
         if (index % 9 == 4) {
@@ -2375,7 +2414,7 @@ class MainWindow final : public QMainWindow {
         refresh();
     }
     void applyMove(Move move) {
-        replayTimer_.stop();
+        stopReplay();
         pushUndoSnapshot();
         const std::array<Move, 1> moves = {move};
         applyEditorMoves(moves);
@@ -2383,7 +2422,7 @@ class MainWindow final : public QMainWindow {
         refresh();
     }
     void applyFormula(const QString &text) {
-        replayTimer_.stop();
+        stopReplay();
         const auto moves = editor::parse_legacy_moves(text.toStdString());
         pushUndoSnapshot();
         applyEditorMoves(moves);
@@ -2391,7 +2430,7 @@ class MainWindow final : public QMainWindow {
         refresh();
     }
     void applyInverseFormula(const QString &text) {
-        replayTimer_.stop();
+        stopReplay();
         const auto moves = cube::inverse(editor::parse_legacy_moves(text.toStdString()));
         pushUndoSnapshot();
         applyEditorMoves(moves);
@@ -2418,7 +2457,7 @@ class MainWindow final : public QMainWindow {
         return s;
     }
     void applyZblsPreset() {
-        replayTimer_.stop();
+        stopReplay();
         pushUndoSnapshot();
         raw_ = solvedBaseKeepingFrame();
         // Mask top-layer corners and edge side stickers to '?', mark 4 U edges with a
@@ -2432,7 +2471,7 @@ class MainWindow final : public QMainWindow {
         refresh();
     }
     void applyOllPreset() {
-        replayTimer_.stop();
+        stopReplay();
         pushUndoSnapshot();
         raw_ = solvedBaseKeepingFrame();
         // Mask top-layer sides to '?', mark all 8 U-face non-center stickers with the
@@ -2446,7 +2485,7 @@ class MainWindow final : public QMainWindow {
         refresh();
     }
     void applyF2lPreset() {
-        replayTimer_.stop();
+        stopReplay();
         pushUndoSnapshot();
         raw_ = solvedBaseKeepingFrame();
         for (int idx : {0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 18, 19, 20, 36, 37, 38, 45, 46, 47})
@@ -2455,7 +2494,7 @@ class MainWindow final : public QMainWindow {
         refresh();
     }
     void applyOllcpPreset() {
-        replayTimer_.stop();
+        stopReplay();
         pushUndoSnapshot();
         raw_ = solvedBaseKeepingFrame();
         // F2L + all 4 U-layer corners remain full color; 4 U-layer edges keep a
@@ -2469,7 +2508,7 @@ class MainWindow final : public QMainWindow {
         refresh();
     }
     void openXCrossDialog() {
-        replayTimer_.stop();
+        stopReplay();
         CubeState baseCube;
         try {
             const auto p = pattern();
@@ -2491,7 +2530,7 @@ class MainWindow final : public QMainWindow {
         }
     }
     void resetEditor(editor::Reset reset, editor::Pieces pieces = editor::Pieces::All, bool recordUndo = true) {
-        replayTimer_.stop();
+        stopReplay();
         if (recordUndo)
             pushUndoSnapshot();
         const auto seed = std::random_device{}();
@@ -2532,11 +2571,18 @@ class MainWindow final : public QMainWindow {
         formulaPanel_->activateWindow();
         return formulaPanel_;
     }
-    void startReplay(ResultData data) {
+    void stopReplay() {
         replayTimer_.stop();
+        replay_.reset();
+    }
+    void startReplay(ResultData data) {
+        auto displayed = data.start;
+        if (data.generate && data.formula)
+            for (int i = 0; i < 6; ++i)
+                if (data.target.center_ori[i] < 0) displayed.center_ori[i] = -1;
+        restore(displayed, true);
         replay_ = std::move(data);
         replayPosition_ = 0;
-        restore(replay_->start);
         replayTimer_.start(400);
         replayStep();
     }
@@ -2551,13 +2597,14 @@ class MainWindow final : public QMainWindow {
         const auto move = replay_->moves[replayPosition_++];
         const std::array<Move, 1> moves = {move};
         applyEditorMoves(moves);
+        dirty_ = true;
         refresh();
         statusBar()->showMessage(QString("%1 / %2 · %3")
                                      .arg(replayPosition_)
                                      .arg(replay_->moves.size())
                                      .arg(qstr(format_move(move))));
     }
-    void savePath(const QString &path, bool legacy = false) {
+    void savePath(const QString &path, bool legacy = false, bool recovery = false) {
         QByteArray bytes;
         if (legacy) {
             for (auto *row : rows_) {
@@ -2592,6 +2639,11 @@ class MainWindow final : public QMainWindow {
                     r["optimality_proven"] = d->optimalityProven;
                     r["start"] = patternJson(d->start);
                     r["terminal"] = patternJson(d->terminal);
+                    if (d->formula) {
+                        r["search"] = d->search;
+                        r["residual_u"] = d->residualU;
+                        r["mcc"] = d->mcc;
+                    }
                 }
                 records.append(r);
             }
@@ -2601,7 +2653,7 @@ class MainWindow final : public QMainWindow {
             for (auto x : rememberedCenters_)
                 remembered.append(static_cast<int>(x));
             bytes = QJsonDocument(QJsonObject{{"format", "CubeExplorerModern"},
-                                              {"version", 3},
+                                              {"version", 4},
                                               {"editor", qstr(raw_)},
                                               {"centers", centers},
                                               {"remembered_centers", remembered},
@@ -2612,14 +2664,28 @@ class MainWindow final : public QMainWindow {
         QSaveFile file(path);
         if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit())
             throw std::runtime_error("无法安全保存文件，原文件未被替换");
-        dirty_ = false;
+        if (legacy) return;
+        // Only restore proof flags for unchanged workspaces saved by this installation.
+        auto known = preferences_.value("Workspace/VerifiedFiles").toStringList();
+        const auto digest = QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
+        known.removeAll(digest);
+        known.prepend(digest);
+        preferences_.setValue("Workspace/VerifiedFiles", known.mid(0, 128));
+        if (!recovery) dirty_ = false;
     }
     void loadPath(const QString &path, bool append = false) {
         if (loading_)
             throw std::runtime_error("正在加载文件");
+        const bool resume = replayTimer_.isActive();
+        replayTimer_.stop();
         loading_ = true;
         cancelLoad_ = false;
-        auto resetLoading = qScopeGuard([this] { loading_ = false; });
+        auto resetLoading = qScopeGuard([this, resume] {
+            loading_ = false;
+            if (resume && replay_) replayTimer_.start();
+            pumpSearches();
+            updateStatusHint();
+        });
         int checked = 0;
         const auto pollLoad = [this, &checked] {
             if (++checked % 64 == 0)
@@ -2633,6 +2699,8 @@ class MainWindow final : public QMainWindow {
         const auto bytes = file.readAll();
         QJsonParseError error;
         const auto document = QJsonDocument::fromJson(bytes, &error);
+        if (bytes.trimmed().startsWith('{') && !document.isObject())
+            throw std::invalid_argument("工作区 JSON 无效，原内容已保留");
         struct Entry {
             PatternState p;
             QString name;
@@ -2647,6 +2715,11 @@ class MainWindow final : public QMainWindow {
             const auto object = document.object();
             if (object.value("format") != "CubeExplorerModern")
                 throw std::invalid_argument("不是 Cube Explorer 工作区");
+            const int version = object.value("version").toInt(-1);
+            if (version < 1 || version > 4 || !object["records"].isArray())
+                throw std::invalid_argument("工作区版本不受支持或记录格式无效");
+            const bool trusted = preferences_.value("Workspace/VerifiedFiles").toStringList().contains(
+                QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex()));
             const auto editor = object.value("editor").toString().toStdString();
             if (editor.size() != 54 || editor.find_first_not_of("URFDLBurfdlb?@.012345") != std::string::npos)
                 throw std::invalid_argument("工作区编辑贴纸无效");
@@ -2682,60 +2755,31 @@ class MainWindow final : public QMainWindow {
                 e.name = r.value("name").toString();
                 e.generate = r.value("generate").toBool();
                 e.formula = r.value("formula_mode").toBool();
+                if (!e.formula && !ordinaryPattern(e.p))
+                    throw std::invalid_argument("部分图案必须使用公式模式");
                 if (r.contains("moves")) {
                     ResultData d;
                     d.target = e.p;
+                    if (!r["moves"].isString() || !r["turns"].isDouble() || !r["rotations"].isDouble())
+                        throw std::invalid_argument("工作区公式或计步缺失");
                     d.moves = parse_moves(r.value("moves").toString().toStdString());
-                    d.turns = r.value("turns").toInt();
-                    d.rotations = r.value("rotations").toInt();
+                    d.turns = r.value("turns").toInt(-1);
+                    d.rotations = r.value("rotations").toInt(-1);
                     d.formula = e.formula;
                     d.generate = e.generate;
-                    d.optimalityProven = r.value("optimality_proven").toBool(false);
+                    d.optimalityProven = trusted && r.value("optimality_proven").toBool(false);
                     d.start = readPattern(r.value("start").toObject());
                     d.terminal = readPattern(r.value("terminal").toObject());
+                    if (d.formula) {
+                        d.search = r["search"].toObject();
+                        d.residualU = r["residual_u"].toInt(-1);
+                        d.mcc = r["mcc"].toDouble(-1);
+                        validateWorkspaceFormula(d, version < 4);
+                    }
                     if (turn_count(d.moves) != d.turns || rotation_count(d.moves) != d.rotations ||
                         apply_pattern(d.start, d.moves) != d.terminal)
                         throw std::invalid_argument("文件中的公式、终态或计步不一致");
-                    if (d.formula) {
-                        PatternRequest request;
-                        request.pattern = e.p;
-                        request.direction = e.generate ? PatternDirection::Generate : PatternDirection::Solve;
-                        request.allowed_moves = all_moves();
-                        request.max_turns = 40;
-                        request.reject_alternating_triples = false;
-                        request.remove_u_symmetric_prefix = false;
-                        request.modulo_u = true;
-                        PatternSolution solution;
-                        solution.moves = d.moves;
-                        solution.turn_cost = d.turns;
-                        solution.rotations = d.rotations;
-                        solution.terminal = d.terminal;
-                        // Modulo U follows the input's physical U; workspaces saved by
-                        // 0.3.x anchored it to logical U, so accept that orbit too.
-                        bool verified = false;
-                        for (int face : {-1, static_cast<int>(Face::U)}) {
-                            request.modulo_u_face = face;
-                            for (int u = 0; u < 4 && !verified; ++u) {
-                                solution.residual_u = u;
-                                verified = static_cast<bool>(verify_pattern_solution(request, solution));
-                            }
-                            if (verified)
-                                break;
-                        }
-                        if (!verified)
-                            throw std::invalid_argument("文件公式未满足图案与求解方向的目标");
-                        PatternState expectedStart = e.p;
-                        if (e.generate) {
-                            CubeState start;
-                            start.frame = e.p.frame;
-                            expectedStart = pattern_from_cube(start);
-                            for (int i = 0; i < 6; ++i)
-                                if (e.p.center_ori[i] >= 0)
-                                    expectedStart.center_ori[i] = 0;
-                        }
-                        if (d.start != expectedStart)
-                            throw std::invalid_argument("文件公式起点与方向不一致");
-                    } else {
+                    if (!d.formula) {
                         auto input = completeCube(e.p);
                         auto solveMoves = e.generate ? cube::inverse(d.moves) : d.moves;
                         auto end = cube::apply(input, solveMoves);
@@ -2784,8 +2828,12 @@ class MainWindow final : public QMainWindow {
                 pending.push_back(std::move(e));
             }
         }
-        if (!append)
+        if (!append) {
+            stopReplay();
+            autoRun_ = false;
+            autorunTimer_.stop();
             removeRows([](ResultRow *) { return true; });
+        }
         std::set<std::array<std::uint8_t, 40>> seenIso;
         if (skipIsoOnLoad_) {
             for (auto *existing : rows_)
@@ -2819,8 +2867,7 @@ class MainWindow final : public QMainWindow {
         }
         if (addedAny)
             showLeft(lastWasFormula ? 1 : 0);
-        if (!append)
-            dirty_ = false;
+        if (!append) dirty_ = false;
     }
     // The UI harness calls the same handlers and real buttons as interactive use.
     const std::string &rawFacelets() const {

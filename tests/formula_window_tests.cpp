@@ -376,7 +376,8 @@ int main(int argc, char **argv) {
             dfRaw[25] = 'F';
             dfRaw[28] = 'D';
             const auto dfPattern = apply_pattern(parse_pattern_facelets(dfRaw), parse_moves("F"));
-            FormulaWindow live(dfPattern, false, {});
+            std::vector<ResultData> streamed;
+            FormulaWindow live(dfPattern, false, [&](ResultData d) { streamed.push_back(std::move(d)); });
             live.show();
             live.setModuloU(false);
             live.setMccSortMode(2);
@@ -398,6 +399,31 @@ int main(int argc, char **argv) {
             live.setMccSortMode(1); // triggers rebuildOutput()
             require(std::abs(vbar->value() - midPos) <= 2,
                     "rebuildOutput() must preserve scroll position instead of jumping to top");
+            live.setMccSortMode(0);
+            live.addResults();
+            int visible = 0;
+            for (auto block = liveOut->document()->begin(); block.isValid(); block = block.next()) {
+                if (block.userState() < 0) continue;
+                require(block.userState() == visible++, "Rebuilt output points to the wrong formula");
+            }
+            require(visible == live.resultCount(), "Output contains unmapped formula rows");
+            auto reference = live.request();
+            reference.collect_solutions = true;
+            const auto expected = enumerate_pattern(reference);
+            require(streamed.size() == expected.solutions.size(), "Batch output lost results");
+            for (std::size_t i = 0; i < streamed.size(); ++i)
+                require(streamed[i].moves == expected.solutions[i].moves &&
+                            streamed[i].terminal == expected.solutions[i].terminal &&
+                            streamed[i].turns == expected.solutions[i].turn_cost,
+                        "Batch order, cost or terminal changed");
+            live.clearResults();
+            live.smokeConfigure(dfPattern, 8);
+            live.findChild<QSpinBox *>("formulaResultLimit")->setValue(0);
+            live.startSearch();
+            QTimer::singleShot(15, &live, [&] { live.stopSearch(); });
+            waitIdle(live);
+            require(live.lastReport() && live.lastReport()->results == std::size_t(live.resultCount()),
+                    "Cancellation dropped accepted results");
         }
         std::cout << "formula_window_tests: " << checks << " checks passed\n";
     } catch (const std::exception &error) {

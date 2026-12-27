@@ -1,4 +1,5 @@
 #include "formula_window.hpp"
+#include "formula_settings.hpp"
 #include "ui_i18n.hpp"
 #include "ui_icons.hpp"
 #include <QClipboard>
@@ -617,9 +618,14 @@ void FormulaWindow::showMccParamsDialog() {
     }
 }
 
+void FormulaWindow::score(ResultData &r) {
+    r.mcc = compute_mcc(r.moves, mccParams_, mccIgnoreAuf_);
+    if (r.mcc >= 0) bestMcc_ = std::min(bestMcc_, r.mcc);
+}
+
 void FormulaWindow::recomputeAllMcc() {
-    for (auto &r : results_)
-        r.mcc = compute_mcc(r.moves, mccParams_, mccIgnoreAuf_);
+    bestMcc_ = std::numeric_limits<double>::infinity();
+    for (auto &r : results_) score(r);
     updateStatusLine();
 }
 
@@ -701,6 +707,9 @@ void FormulaWindow::rebuildOutput() {
     hoveredBlock_ = -1;
     output_->setExtraSelections({});
     output_->setPlainText(lines.join('\n'));
+    std::size_t k = 0;
+    for (auto block = output_->document()->begin(); block.isValid() && k < limit; block = block.next())
+        if (isResultLine(block.text())) block.setUserState(int(order[k++]));
     if (vbar)
         vbar->setValue((mode == 0 && wasAtBottom) ? vbar->maximum() : std::min(prevV, vbar->maximum()));
     if (hbar)
@@ -913,17 +922,26 @@ void FormulaWindow::configureState(bool busy) {
         onBusy(busy);
 }
 
-void FormulaWindow::appendResult(ResultData data) {
-    data.mcc = compute_mcc(data.moves, mccParams_, mccIgnoreAuf_);
-    results_.push_back(std::move(data));
-    if (!mccSort_ || mccSort_->currentIndex() == 0) {
-        output_->appendPlainText(formatResultLine(results_.back()));
+void FormulaWindow::appendResults(std::vector<ResultData> batch) {
+    const int first = resultCount();
+    const bool sorted = mccSort_ && mccSort_->currentIndex() != 0;
+    QStringList lines;
+    for (auto &data : batch) {
+        score(data);
+        if (!sorted) lines << formatResultLine(data);
+        results_.push_back(std::move(data));
+    }
+    if (!sorted) {
+        output_->appendPlainText(lines.join('\n'));
+        auto block = output_->document()->lastBlock();
+        for (int i = resultCount() - 1; i >= first; --i, block = block.previous())
+            block.setUserState(i);
     } else {
         const auto now = std::chrono::steady_clock::now();
         const auto interval = results_.size() <= 1000   ? std::chrono::milliseconds(400)
                             : results_.size() <= 5000 ? std::chrono::milliseconds(800)
                                                       : std::chrono::milliseconds(1500);
-        if (results_.size() == 1 || now - lastLiveSort_ >= interval) {
+        if (first == 0 || now - lastLiveSort_ >= interval) {
             lastLiveSort_ = now;
             rebuildOutput();
         }
@@ -936,6 +954,7 @@ void FormulaWindow::clearResults() {
     if (busy_)
         return;
     results_.clear();
+    bestMcc_ = std::numeric_limits<double>::infinity();
     hoveredBlock_ = -1;
     output_->setExtraSelections({});
     output_->clear();
@@ -1013,12 +1032,8 @@ QString FormulaWindow::statusLineText() const {
         parts << trUi("深度 %1", "depth %1").arg(progressDepth_);
         parts << trUi("%1 秒", "%1 s").arg(progressSeconds_, 0, 'f', 1);
     }
-    double bestMcc = std::numeric_limits<double>::infinity();
-    for (const auto &r : results_)
-        if (r.mcc >= 0.0 && r.mcc < bestMcc)
-            bestMcc = r.mcc;
-    if (std::isfinite(bestMcc))
-        parts << trUi("最佳 MCC %1", "best MCC %1").arg(bestMcc, 0, 'f', 1);
+    if (std::isfinite(bestMcc_))
+        parts << trUi("最佳 MCC %1", "best MCC %1").arg(bestMcc_, 0, 'f', 1);
     return parts.join(" · ");
 }
 
@@ -1027,12 +1042,8 @@ QString FormulaWindow::statusLineFullText() const {
     if (!statisticsText_.isEmpty())
         header += (header.isEmpty() ? "" : " · ") + statisticsText_;
     header += (header.isEmpty() ? "" : " · ") + trUi("已验证 %1 条", "%1 verified").arg(results_.size());
-    double bestMcc = std::numeric_limits<double>::infinity();
-    for (const auto &r : results_)
-        if (r.mcc >= 0.0 && r.mcc < bestMcc)
-            bestMcc = r.mcc;
-    if (std::isfinite(bestMcc))
-        header += trUi(" · 最佳 MCC %1", " · best MCC %1").arg(bestMcc, 0, 'f', 1);
+    if (std::isfinite(bestMcc_))
+        header += trUi(" · 最佳 MCC %1", " · best MCC %1").arg(bestMcc_, 0, 'f', 1);
     return header;
 }
 
@@ -1109,8 +1120,8 @@ void FormulaWindow::appendMessage(const QString &message) {
 
 bool FormulaWindow::postAndWait(std::uint64_t generation, std::stop_token stop,
                                 std::function<void()> action) {
-    if (stop.stop_requested())
-        return false;
+    // Cancellation may release the producer, but already accepted formulas
+    // stay queued ahead of finish() on this same QObject.
     auto delivery = std::make_shared<FormulaDelivery>();
     QMetaObject::invokeMethod(
         this,
@@ -1243,32 +1254,40 @@ void FormulaWindow::startSearch() {
                     : trUi("当前限制下无法求解，请检查允许的转动或预旋转设置。",
                            "No solution under the current restrictions. Check allowed moves or pre-rotation settings.");
     worker_ = std::jthread([this, request, generation, noResults](std::stop_token stop) mutable {
+        std::vector<ResultData> pending;
+        auto lastFlush = std::chrono::steady_clock::now();
+        auto flush = [&] {
+            if (pending.empty()) return;
+            postAndWait(generation, stop, [this, batch = std::move(pending)]() mutable {
+                appendResults(std::move(batch));
+            });
+            pending.clear();
+            lastFlush = std::chrono::steady_clock::now();
+        };
         try {
+            const auto start = pattern_start(request);
+            const auto current = formulaSettings(request);
             request.cancelled = [stop] { return stop.stop_requested(); };
             const auto report = enumerate_pattern(
                 request,
-                [this, &request, generation, stop](const PatternSolution &solution) {
+                [&](const PatternSolution &solution) {
                     ResultData data;
                     data.target = request.pattern;
-                    data.start = request.pattern;
+                    data.start = start;
+                    data.search = current;
+                    data.residualU = solution.residual_u;
                     data.terminal = solution.terminal;
                     data.moves = solution.moves;
                     data.turns = solution.turn_cost;
                     data.rotations = solution.rotations;
                     data.generate = request.direction == PatternDirection::Generate;
                     data.optimalityProven = solution.optimality_proven;
-                    if (data.generate) {
-                        CubeState initial;
-                        initial.frame = request.pattern.frame;
-                        data.start = pattern_from_cube(initial);
-                        for (int face = 0; face < 6; ++face)
-                            if (request.pattern.center_ori[face] >= 0)
-                                data.start.center_ori[face] = 0;
-                    }
-                    postAndWait(generation, stop,
-                                [this, data = std::move(data)]() mutable { appendResult(std::move(data)); });
+                    pending.push_back(std::move(data));
+                    if (pending.size() >= 128 || std::chrono::steady_clock::now() - lastFlush >= std::chrono::milliseconds(40))
+                        flush();
                 },
-                [this, generation, stop](const PatternProgress &progress) {
+                [&](const PatternProgress &progress) {
+                    flush();
                     postAndWait(generation, stop, [this, progress] {
                         if (progress.depth_started) {
                             if (mccSort_ && mccSort_->currentIndex() != 0 && !results_.empty())
@@ -1287,6 +1306,7 @@ void FormulaWindow::startSearch() {
                             updateStatusLine();
                     });
                 });
+            flush();
             finish(generation,
                    (report.stop == PatternStop::Cancelled   ? "计算停止。"
                     : report.exhausted() ? (report.results == 0 ? noResults : QStringLiteral("计算完成。"))
@@ -1294,6 +1314,7 @@ void FormulaWindow::startSearch() {
                        (report.message.empty() ? QString{} : "\n" + friendlyError(report.message)),
                    report);
         } catch (const std::exception &error) {
+            flush();
             finish(generation, stop.stop_requested()
                                    ? "计算停止。"
                                    : QString("搜索失败：%1").arg(friendlyError(error.what())));
@@ -1333,11 +1354,8 @@ int FormulaWindow::resultIndexAt(const QPoint &viewportPos) const {
     const auto line = cursor.block().text().trimmed();
     if (!isResultLine(line))
         return -1;
-    // Display lines are unique per result (distinct move sequences).
-    for (std::size_t i = 0; i < results_.size(); ++i)
-        if (formatResultLine(results_[i]) == line)
-            return static_cast<int>(i);
-    return -1;
+    const auto i = cursor.block().userState();
+    return i >= 0 && i < resultCount() ? i : -1;
 }
 
 void FormulaWindow::updateHoverLine(const QPoint &viewportPos) {

@@ -117,4 +117,6 @@ struct ResultData {
     int turns = 0, rotations = 0;
     double mcc = -1.0;
     bool formula = true, generate = false, optimalityProven = false;
+    QJsonObject search;
+    int residualU = 0;
 };

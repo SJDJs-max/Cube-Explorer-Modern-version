@@ -118,8 +118,11 @@ config = {"mcpServers": {"cube-explorer": {
 # Include the complete application source plus input data required to rebuild.
 # Tools can be reconstructed from the locked portable bootstrap instructions.
 source_files = [ROOT / name for name in ("CMakeLists.txt", "README.md", "NOTICE.txt", "LICENSE", "AGENTS.md", ".gitignore", ".clang-format")]
-for directory in ("include", "src", "assets", "tests", "scripts", "docs", "help", "tables", "lsll"):
-    source_files.extend(p for p in (ROOT / directory).rglob("*") if p.is_file() and p.suffix not in {".png", ".pyc"})
+for directory in ("include", "src", "assets", "tests", "scripts", "docs", "help", "tables"):
+    source_files.extend(p for p in (ROOT / directory).rglob("*")
+                        if p.is_file() and p.suffix not in {".png", ".pyc"}
+                        and p.relative_to(ROOT).parts[:3] not in {("scripts", "zbls", "output"),
+                                                                 ("scripts", "zbls", "sample_output")})
 for path in (ROOT / "mcp").iterdir():
     if path.is_file() and path.suffix in {".py", ".md", ".lock", ".spec"}:
         source_files.append(path)

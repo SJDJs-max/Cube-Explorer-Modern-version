@@ -74,7 +74,9 @@ class FormulaWindow final : public QDialog {
     static bool isResultLine(const QString &line);
     void updateHoverLine(const QPoint &viewportPos);
     int hoveredBlock_ = -1;
-    void appendResult(ResultData);
+    double bestMcc_ = std::numeric_limits<double>::infinity();
+    void score(ResultData &);
+    void appendResults(std::vector<ResultData>);
     void appendMessage(const QString&);
     void finish(std::uint64_t, QString, std::optional<PatternReport> = std::nullopt);
     bool postAndWait(std::uint64_t, std::stop_token, std::function<void()>);
