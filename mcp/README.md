@@ -83,11 +83,11 @@
 
 公式枚举默认不设深度、条数、时间或节点预算，可用 `cancel_job` 终止；需要有限任务时显式指定预算。`get_job.items[].progress` 包含 `depth`、`depth_started`、累计 `depth_start_count`、`results` 和节点数，每一新搜索深度均强制上报。轮询可能错过瞬时的 `depth_started=true`，可通过累计计数观察已开启多少层。每条公式的 `optimality_proven` 仅在算法证明其为最短层时为 true；继续枚举的更长公式不会标最优，`min_turns` 跳过未证明的较短层也不会伪造证明。项目 summary 的 `results` 是已发布条数，核心以流式回调输出，不需在内存累积公式列表。
 
-普通二阶段 summary 的 `search_axes` 为 1 或 3，每条结果的 `search_axis` 为 0=UD、1=RL、2=FB（输入逻辑中心坐标）。三轴返回实时改进的真实候选，共享 `target_turns` 终止条件；并行调度可能使两次搜索返回不同的合法公式。`use_triple_search` 不能用于 `optimal/formula`。原始剪枝表在进程内共享并常驻，相同规范路径只加载一次。性能与原算法迁移说明见 `docs/twophase-migration.md`，其中性能对照基线是本轮修改前的新版 C++，不是原版 Delphi 的实测。
+普通二阶段 summary 的 `search_axes` 为 1 或 3，每条结果的 `search_axis` 为 0=UD、1=RL、2=FB（输入逻辑中心坐标）。三轴返回实时改进的真实候选，共享 `target_turns` 终止条件；并行调度可能使两次搜索返回不同的合法公式。`use_triple_search` 不能用于 `optimal/formula`。原始剪枝表在进程内共享并常驻，相同规范路径只加载一次。
 
 `optimal` 使用原始剪枝表的 UD / RL / FB 三轴 IDA*。每次返回一条新公式；读取每条结果和项目 summary 中的 `optimality_proven` 判断是否已证明最短。`solved=true` 仅表示有合法公式：超时、取消或节点预算可能保留未证明最优的 `initial_solution`。`excluded_solutions` 排除较短公式后找到的更长公式也不会被标最优。最优的 `search_complete=true` 表示给定深度范围的规范路径已穷尽，并不等同于 `optimality_proven`。
 
-例如 generate 请求的 `initial_solution` 应从复原态生成输入目标；`excluded_solutions` 可以直接使用之前同方向返回的 `formula`。引擎会完成所需方向变换，不需要客户端手动取逆。核心说明见 `docs/optimal-migration.md`。
+例如 generate 请求的 `initial_solution` 应从复原态生成输入目标；`excluded_solutions` 可以直接使用之前同方向返回的 `formula`。引擎会完成所需方向变换，不需要客户端手动取逆。
 
 `pattern` 必须含 `cp[8],co[8],ep[12],eo[12]`；-1 表示该位置的身份或朝向未知。角块顺序 `URF,UFL,ULB,UBR,DFR,DLF,DBL,DRB`，棱块顺序 `UR,UF,UL,UB,DR,DF,DL,DB,FR,FL,BL,BR`。身份分别为 0..7 / 0..11；朝向分别为 0..2 / 0..1。可附加 `frame:0..23` 和 `center_ori[6]`。建议通过 `validate_cube/apply_moves` 返回的 `pattern` 继续运算，不猜测 frame 编号。
 

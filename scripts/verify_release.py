@@ -20,6 +20,8 @@ for row in manifest:
 for name in ("README.en.md", "help/index.html", "help/index.en.html"):
     assert (release / name).read_bytes() == (root / name).read_bytes(), f"{name}: outdated copy"
 
+assert {p.name for p in (release / "docs").iterdir()} == {"BUILD.md", "MCP.md"}, "unexpected documents in the release"
+
 class HelpLinks(HTMLParser):
     def __init__(self):
         super().__init__()
@@ -50,7 +52,12 @@ for help_name in ("help/index.html", "help/index.en.html"):
 for file in (release / "corresponding-source.zip", root / "dist/CubeExplorerModern-win64.zip"):
     with zipfile.ZipFile(file) as archive:
         assert archive.testzip() is None, file
-        if file.name == "corresponding-source.zip":
+        if file.name != "corresponding-source.zip":
+            # The build computer's own folders are of no use to anyone else.
+            assert str(root).replace("\\", "\\\\") not in archive.read("CubeExplorerModern/mcp-config.json").decode("utf-8")
+        else:
+            assert {n for n in archive.namelist() if n.startswith("docs/")} == {"docs/BUILD.md"}, "unexpected documents in the source"
+            assert not any(n.startswith("scripts/zbls/") for n in archive.namelist()), "private scripts in the source"
             for name in ("src/core/model.cpp", "src/core/twophase.cpp", "src/core/pattern.cpp", "src/core/optimal.cpp",
                          "src/core/template_search.cpp", "src/core/metric_solver.cpp", "src/core/symmetry_search.cpp",
                          "src/app/web_server.cpp", "src/app/symmetry_editor_dialog.cpp", "tests/metric_solver_tests.cpp",

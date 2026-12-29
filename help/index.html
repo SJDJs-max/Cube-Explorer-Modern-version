@@ -118,7 +118,7 @@
 </section>
 
 <section id="mcp"><h2>AI / MCP 批量调用</h2>
-<p><code>mcp/CubeExplorerMcp.exe</code> 是本地 stdio MCP 服务，通过常驻 <code>CubeExplorerEngine.exe</code> 调用本机 C++ 求解核心，无需外部 API Key。根目录的 <code>mcp-config.json</code> 已预填路径，支持 <code>get_capabilities</code>、<code>validate_cube</code>、<code>apply_moves</code>、<code>submit_solve</code>、<code>validate_templates</code>、<code>submit_templates</code>、<code>get_job</code>、<code>get_results</code>、<code>cancel_job</code>。详细协议见 <a href="../docs/MCP.md">MCP 接口说明</a>。</p>
+<p><code>mcp/CubeExplorerMcp.exe</code> 是本地 stdio MCP 服务，通过常驻 <code>CubeExplorerEngine.exe</code> 调用本机 C++ 求解核心，无需外部 API Key。根目录的 <code>mcp-config.json</code> 是配置模板，使用前请把其中的路径改成本机的解压位置，支持 <code>get_capabilities</code>、<code>validate_cube</code>、<code>apply_moves</code>、<code>submit_solve</code>、<code>validate_templates</code>、<code>submit_templates</code>、<code>get_job</code>、<code>get_results</code>、<code>cancel_job</code>。详细协议见 <a href="../docs/MCP.md">MCP 接口说明</a>。</p>
 </section>
 
 <section id="algorithm"><h2>核心源码导读</h2>
@@ -130,7 +130,6 @@
   <tr><td><code>src/core/pattern.cpp</code> / <code>src/core/mcc.cpp</code></td><td>宽转/中层/模 U 公式搜索、O(1) 增量查表游标、防合成禁用约束与 MCC 评分引擎</td></tr>
   <tr><td><code>src/app/main_window.hpp</code> / <code>formula_window.cpp</code> / <code>xcross_dialog.hpp</code></td><td>Qt 6 桌面界面、视图同步、双语、日夜主题、自定义快捷键与 Cross 快速求解</td></tr>
 </table>
-<p>更多架构与验证文档：<a href="../docs/UI-MIGRATION.md">界面迁移说明</a> · <a href="../docs/twophase-migration.md">二阶段算法说明</a> · <a href="../docs/pattern-migration.md">公式算法与剪枝证明</a> · <a href="../docs/template-migration.md">模板枚举说明</a> · <a href="../docs/CORE-VALIDATION.md">核心验证报告</a>。</p>
 </section>
 
 <section id="limits"><h2>许可与致谢</h2>

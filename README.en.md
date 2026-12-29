@@ -120,7 +120,7 @@ Cube-Explorer-Modern-version/
 ├── scripts/               # Portable Windows toolchain bootstrap, build, test, package & verification scripts
 ├── assets/                # Application icon & Qt resources
 ├── help/                  # Offline user guide (help/index.html)
-├── docs/                  # Migration notes, performance benchmarks & build documentation
+├── docs/                  # Build instructions
 ├── CMakeLists.txt         # CMake build definition
 ├── LICENSE                # GPL-3.0 license
 └── NOTICE.txt             # Attribution & third-party component notices
@@ -141,7 +141,7 @@ Cube-Explorer-Modern-version/
 .\scripts\package.ps1
 ```
 
-See [docs/BUILD.md](docs/BUILD.md) and [docs/CORE-VALIDATION.md](docs/CORE-VALIDATION.md) for details.
+See [docs/BUILD.md](docs/BUILD.md) for details.
 
 ---
 

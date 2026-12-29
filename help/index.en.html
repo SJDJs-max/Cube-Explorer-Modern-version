@@ -116,7 +116,7 @@
 </section>
 
 <section id="mcp"><h2>AI / MCP Batch Integration</h2>
-<p><code>mcp/CubeExplorerMcp.exe</code> exposes a local stdio MCP server backed by <code>CubeExplorerEngine.exe</code> with no external API key required. Pre-populated paths are included in <code>mcp-config.json</code>, providing <code>get_capabilities</code>, <code>validate_cube</code>, <code>apply_moves</code>, <code>submit_solve</code>, <code>validate_templates</code>, <code>submit_templates</code>, <code>get_job</code>, <code>get_results</code>, and <code>cancel_job</code>. See <a href="../docs/MCP.md">MCP Documentation</a> for the full schema.</p>
+<p><code>mcp/CubeExplorerMcp.exe</code> exposes a local stdio MCP server backed by <code>CubeExplorerEngine.exe</code> with no external API key required. The template <code>mcp-config.json</code> needs the path of your unpacked folder. The service provides <code>get_capabilities</code>, <code>validate_cube</code>, <code>apply_moves</code>, <code>submit_solve</code>, <code>validate_templates</code>, <code>submit_templates</code>, <code>get_job</code>, <code>get_results</code>, and <code>cancel_job</code>. See <a href="../docs/MCP.md">MCP Documentation</a> for the full schema.</p>
 </section>
 
 <section id="algorithm"><h2>Core Source Guide</h2>
@@ -128,7 +128,6 @@
   <tr><td><code>src/core/pattern.cpp</code> / <code>src/core/mcc.cpp</code></td><td>Formula solver with O(1) incremental PDB cursors, ban-safe pruning &amp; native MCC engine</td></tr>
   <tr><td><code>src/app/main_window.hpp</code> / <code>formula_window.cpp</code> / <code>xcross_dialog.hpp</code></td><td>Qt 6 GUI, view-synced thumbnails, bilingual UI, themes, custom shortcuts &amp; Cross Quick Solver</td></tr>
 </table>
-<p>Technical documentation: <a href="../docs/UI-MIGRATION.md">UI Migration</a> · <a href="../docs/twophase-migration.md">Two-Phase Notes</a> · <a href="../docs/pattern-migration.md">Formula &amp; Pruning Proofs</a> · <a href="../docs/template-migration.md">Template Migration</a> · <a href="../docs/CORE-VALIDATION.md">Core Validation Report</a>.</p>
 </section>
 
 <section id="limits"><h2>License &amp; Attribution</h2>

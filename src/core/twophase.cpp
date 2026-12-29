@@ -1,6 +1,6 @@
 // Modern C++ migration of Herbert Kociemba's Cube Explorer (GPL-3.0).
 // Source correspondence: CubeDefs.pas, CubiCube.pas, Symmetries.pas,
-// CordCube.pas and Search.pas. See docs/twophase-migration.md.
+// CordCube.pas and Search.pas.
 #include "cube/twophase.hpp"
 
 #include <algorithm>

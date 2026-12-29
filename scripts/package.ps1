@@ -17,6 +17,6 @@ if ($LASTEXITCODE) { throw 'Qt deployment failed.' }
 Copy-Item -LiteralPath (Join-Path $CubeWork 'tools\Qt\plugins\platforms\qoffscreen.dll') -Destination (Join-Path $CubeRelease 'platforms') -Force
 & (Join-Path $CubeWork 'tools\python-package\tools\python.exe') (Join-Path $PSScriptRoot 'package_release.py')
 if ($LASTEXITCODE) { throw 'Release assembly failed.' }
-$CubeOriginal = Get-Content -LiteralPath (Join-Path $CubeWork 'docs\raw-sha256.json') -Raw | ConvertFrom-Json
-if (Test-Path -LiteralPath $CubeOriginal[0].Path) { & (Join-Path $PSScriptRoot 'verify-raw.ps1') }
+# Only where the read-only original sources are kept beside this project.
+if ((Test-Path -LiteralPath (Join-Path $CubeWork 'docs\raw-sha256.json')) -and (Test-Path -LiteralPath (Join-Path $CubeWork '..\raw'))) { & (Join-Path $PSScriptRoot 'verify-raw.ps1') }
 Write-Output "Portable release: $CubeRelease"

@@ -31,7 +31,6 @@ if ($Test) {
         }
     }
 }
-$CubeOriginal = Get-Content -LiteralPath (Join-Path $CubeWork 'docs\raw-sha256.json') -Raw | ConvertFrom-Json
-if (Test-Path -LiteralPath $CubeOriginal[0].Path) { & (Join-Path $PSScriptRoot 'verify-raw.ps1') }
-else { Write-Output 'Original reference is not present here; the migrated source builds independently.' }
+# Only where the read-only original sources are kept beside this project.
+if ((Test-Path -LiteralPath (Join-Path $CubeWork 'docs\raw-sha256.json')) -and (Test-Path -LiteralPath (Join-Path $CubeWork '..\raw'))) { & (Join-Path $PSScriptRoot 'verify-raw.ps1') }
 Write-Output "Built GUI and engine in $CubeBuild."

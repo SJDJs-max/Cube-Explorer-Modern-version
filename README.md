@@ -128,7 +128,7 @@ CubeExplorer-Modern/
 ├── scripts/               # Windows 便携工具链引导、构建、测试、打包与发布校验脚本
 ├── assets/                # 应用图标与 Qt 资源
 ├── help/                  # 离线中文使用说明（help/index.html）
-├── docs/                  # 算法迁移说明、性能分析与构建文档
+├── docs/                  # 构建说明
 ├── CMakeLists.txt         # CMake 构建定义
 ├── LICENSE                # GPL-3.0 许可证
 └── NOTICE.txt             # 第三方组件与源码归属声明
@@ -151,7 +151,7 @@ CubeExplorer-Modern/
 .\scripts\package.ps1
 ```
 
-更多细节请参考 [docs/BUILD.md](docs/BUILD.md) 与 [docs/CORE-VALIDATION.md](docs/CORE-VALIDATION.md)。
+更多细节请参考 [docs/BUILD.md](docs/BUILD.md)。
 
 ---
 
