@@ -32,4 +32,4 @@ Performance measurements compare the pre-change modern implementation with this 
 
 Deliverable: `dist/CubeExplorerModern-0.3.1/CubeExplorerModern.exe`, archive `dist/CubeExplorerModern-0.3.1-win64.zip`. Keep the whole portable directory. Offline help, MCP configuration, corresponding application and Qt source, licenses and hash inventories accompany it.
 
-Camera and deep symmetry GUI are excluded as requested. Old HTTP, ordinary slice-mode and dedicated huge center tables are not presented as implemented features. Finite test coverage is not a universal correctness/performance proof; every actual output is still independently verified.
+The camera GUI is excluded as requested. The symmetry editor, web server, slice and quarter-turn metrics and center-oriented solving are implemented; the huge optimal solver table is not. Finite test coverage is not a universal correctness/performance proof; every actual output is still independently verified.

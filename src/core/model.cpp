@@ -322,6 +322,7 @@ class MoveParser {
                     }
                 }
                 if(!invert_group && offset<text.size() && text[offset]=='\'') {invert_group=true;++offset;}
+                if(part.empty())continue; // Repeating nothing must not cost time.
                 if(invert_group) part=inverse(part);
                 if(part.size()*repeats>maximum_moves-result.size())fail("Formula is too long");
                 for(unsigned i=0;i<repeats;++i) result.insert(result.end(),part.begin(),part.end());
@@ -480,6 +481,24 @@ Face physical_face(std::uint8_t frame,Face logical) {
 std::uint8_t rotated_frame(std::uint8_t frame,Move rotation) {
     if(!rotation.is_rotation())throw std::invalid_argument("Expected x, y or z rotation");
     return move_transform(frame,rotation).next_frame;
+}
+std::vector<Move> frame_rotations(std::uint8_t from,std::uint8_t to) {
+    check_frame(from);check_frame(to);
+    std::array<bool,24> seen{};
+    std::array<std::vector<Move>,24> words;
+    std::vector<std::uint8_t> queue{from};
+    seen[from]=true;
+    for(std::size_t head=0;!seen[to];++head)
+        for(char symbol:std::string_view("yxz"))for(std::uint8_t power=1;power<=3;++power) {
+            const Move m{symbol,power};
+            const auto next=rotated_frame(queue[head],m);
+            if(seen[next])continue;
+            seen[next]=true;
+            words[next]=words[queue[head]];
+            words[next].push_back(m);
+            queue.push_back(next);
+        }
+    return words[to];
 }
 FaceletState solved_facelets() {
     FaceletState result;for(int i=0;i<54;++i)result.colors[i]=static_cast<std::int8_t>(i/9);return result;

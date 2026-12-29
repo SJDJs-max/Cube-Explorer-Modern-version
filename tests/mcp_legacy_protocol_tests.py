@@ -3,10 +3,12 @@ import argparse
 import asyncio
 import json
 import os
+import re
 from pathlib import Path
 import sys
 
 ROOT = Path(__file__).resolve().parent.parent
+VERSION = re.search(r"project\(\w+ VERSION ([\d.]+)", (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")).group(1)
 
 
 async def probe(version: str, server: Path, engine: Path):
@@ -35,7 +37,7 @@ async def probe(version: str, server: Path, engine: Path):
             "protocolVersion": version, "capabilities": {}, "clientInfo": {"name": "cube-compatibility-test", "version": "1"}}})
         initialized = await response(1)
         assert initialized["protocolVersion"] == version, initialized
-        assert initialized["serverInfo"]["version"] == "0.3.1", initialized
+        assert initialized["serverInfo"]["version"] == VERSION, initialized
         await send({"jsonrpc": "2.0", "method": "notifications/initialized"})
         await send({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
         tools = await response(2)

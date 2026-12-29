@@ -1,8 +1,8 @@
 #include "cube/pattern.hpp"
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cctype>
-#include <deque>
 #include <stdexcept>
 
 namespace cube {
@@ -44,6 +44,59 @@ PatternState apply_pattern(const PatternState& p, std::span<const Move> moves) {
     for (auto move : moves) q = apply_pattern(q, move);
     return q;
 }
+
+namespace {
+// Bits 0 and 1 denote even and odd permutations. For colored stickers the
+// choice of piece also determines its twist/flip, so a matching alone is
+// insufficient. Memoize prefixes by used pieces, orientation sum and parity.
+template<std::size_t N, std::size_t W>
+unsigned marker_parities(const std::array<std::int8_t, N>& ids, const std::array<std::int8_t, N>& ori,
+                         const std::array<std::array<int, W>, N>& stickers, unsigned wanted) {
+    constexpr int base = static_cast<int>(W);
+    if (std::none_of(ori.begin(), ori.end(), [](int o) { return o >= base; })) return wanted;
+    const bool free_orientation = std::ranges::find(ori, -1) != ori.end();
+    unsigned fixed = 0;
+    for (int id : ids) if (id >= 0) fixed |= 1u << id;
+    std::array<unsigned, N> choices{};
+    std::array<std::array<int, N>, N> twists{};
+    for (std::size_t pos = 0; pos < N; ++pos) {
+        const int color = marker_color(ori[pos], base);
+        for (std::size_t id = 0; id < N; ++id) {
+            if (ids[pos] >= 0 ? id != static_cast<unsigned>(ids[pos]) : (fixed & (1u << id)) != 0) continue;
+            int twist = ori[pos];
+            if (color >= 0) {
+                int j = 0;
+                while (j < base && stickers[id][j] / 9 != color) ++j;
+                if (j == base) continue;
+                twist = (marker_slot(ori[pos], base) + base - j) % base;
+            }
+            choices[pos] |= 1u << id;
+            twists[pos][id] = free_orientation ? 0 : twist;
+        }
+    }
+    std::array<std::uint8_t, 1u << N> seen{};
+    unsigned found = 0;
+    auto visit = [&](auto&& self, unsigned used, int sum, int parity) -> void {
+        const unsigned bit = 1u << (sum * 2 + parity);
+        if (seen[used] & bit) return;
+        seen[used] |= static_cast<std::uint8_t>(bit);
+        const auto pos = std::popcount(used);
+        if (pos == static_cast<int>(N)) {
+            if (sum == 0) found |= 1u << parity;
+            return;
+        }
+        unsigned available = choices[pos] & ~used;
+        while (available && (found & wanted) != wanted) {
+            const int id = std::countr_zero(available);
+            available &= available - 1;
+            const int inversions = std::popcount(used >> (id + 1));
+            self(self, used | (1u << id), (sum + twists[pos][id]) % base, parity ^ (inversions & 1));
+        }
+    };
+    visit(visit, 0, 0, 0);
+    return found & wanted;
+}
+} // namespace
 
 Validation validate_pattern(const PatternState& p) {
     if (p.frame >= 24) return {false, "Pattern frame must be in 0..23."};
@@ -102,27 +155,15 @@ Validation validate_pattern(const PatternState& p) {
     const int determined_parity = cp >= 0 ? cp : ep;
     if (all_centers && determined_parity >= 0 && center_sum % 2 != determined_parity)
         return {false, "Center orientations disagree with the cubie permutation parity."};
+    const int required = all_centers ? center_sum % 2 : determined_parity;
+    const auto possible = marker_parities(p.cp, p.co, corner_facelets, required < 0 ? 3u : 1u << required);
+    if (!possible) return {false, "Corner markers have no legal cubie assignment."};
+    if (!marker_parities(p.ep, p.eo, edge_facelets, possible))
+        return {false, "Edge markers have no legal assignment compatible with the corners and centers."};
     return {};
 }
 
 namespace {
-std::vector<Move> frame_path(std::uint8_t from, std::uint8_t to) {
-    std::array<bool, 24> seen{};
-    std::array<std::vector<Move>, 24> paths;
-    std::deque<std::uint8_t> queue;
-    seen[from] = true; queue.push_back(from);
-    while (!queue.empty()) {
-        auto f = queue.front(); queue.pop_front();
-        if (f == to) return paths[f];
-        for (char s : std::string_view("xyz")) for (int power = 1; power <= 3; ++power) {
-            Move m{s, static_cast<std::uint8_t>(power)};
-            const auto g = rotated_frame(f, m);
-            if (!seen[g]) { seen[g] = true; paths[g] = paths[f]; paths[g].push_back(m); queue.push_back(g); }
-        }
-    }
-    throw std::logic_error("Unreachable proper cube frame.");
-}
-
 char normalized_color(char c) {
     return static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
 }
@@ -151,7 +192,7 @@ PatternState parse_pattern_facelets(std::string_view text) {
             markers.colors[i] = static_cast<std::int8_t>(index + (std::islower(static_cast<unsigned char>(c)) ? 6 : 0));
         }
     }
-    markers = apply_facelets(markers, frame_path(frame, 0));
+    markers = apply_facelets(markers, frame_rotations(frame, 0));
     PatternState p; p.frame = frame;
     auto decode = [&](const auto& facelets, auto& ids, auto& ori, int base) {
         for (std::size_t pos = 0; pos < facelets.size(); ++pos) {
@@ -203,7 +244,7 @@ std::string format_pattern_facelets(const PatternState& p) {
     };
     encode(corner_facelets, p.cp, p.co, 3);
     encode(edge_facelets, p.ep, p.eo, 2);
-    markers = apply_facelets(markers, frame_path(0, p.frame));
+    markers = apply_facelets(markers, frame_rotations(0, p.frame));
     std::string text;
     for (int c : markers.colors) {
         if (c < 0) text += '?';
@@ -262,6 +303,7 @@ std::string_view pattern_stop_name(PatternStop stop) noexcept {
     case PatternStop::NodeLimit: return "node_limit";
     case PatternStop::Cancelled: return "cancelled";
     case PatternStop::InvalidInput: return "invalid_input";
+    case PatternStop::ResourceLimit: return "resource_limit";
     }
     return "invalid_input";
 }

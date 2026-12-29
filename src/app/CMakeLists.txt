@@ -1,9 +1,13 @@
-add_executable(CubeExplorerModern WIN32 main.cpp cube_canvas.cpp app_theme.cpp editor_state.cpp formula_window.cpp original_editor_view.cpp pattern_editor_dialog.cpp)
-target_link_libraries(CubeExplorerModern PRIVATE cube_core Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Concurrent Qt6::PrintSupport)
+add_executable(CubeExplorerModern WIN32 main.cpp cube_canvas.cpp app_theme.cpp editor_state.cpp formula_window.cpp original_editor_view.cpp pattern_editor_dialog.cpp symmetry_editor_dialog.cpp web_server.cpp)
+target_link_libraries(CubeExplorerModern PRIVATE cube_core Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Concurrent Qt6::Network Qt6::PrintSupport)
 target_compile_definitions(CubeExplorerModern PRIVATE QT_NO_KEYWORDS CUBE_GUI_VERSION="${PROJECT_VERSION}")
 qt_add_resources(CubeExplorerModern "app_icon"
     PREFIX "/" BASE "${CMAKE_SOURCE_DIR}/assets"
     FILES "${CMAKE_SOURCE_DIR}/assets/rubik.ico")
+# The original pictures of the symmetry elements and types.
+file(GLOB symmetry_pictures CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/assets/symmetry/*.bmp")
+qt_add_resources(CubeExplorerModern "symmetry_pictures"
+    PREFIX "/" BASE "${CMAKE_SOURCE_DIR}/assets" FILES ${symmetry_pictures})
 if(WIN32)
     enable_language(RC)
     configure_file(app.rc.in "${CMAKE_CURRENT_BINARY_DIR}/app.rc" @ONLY)

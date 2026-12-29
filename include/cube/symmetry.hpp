@@ -21,6 +21,10 @@ enum class SymmetryGen : int {
     URF3 = 16
 };
 
+// The symmetry itself as a cubie state. Reflections have corner orientations
+// 3..5 (3 + twist), so the result is no physical cube.
+[[nodiscard]] const CubieState &symmetry_cubie(int sym_index);
+
 // Conjugates a cubie state by symmetry index s in 0..47: S[s] * state * S[s]^-1.
 // Supports both proper rotations (even s) and reflections (odd s).
 [[nodiscard]] CubieState conjugate_cubie(const CubieState &state, int sym_index) noexcept;
@@ -28,7 +32,11 @@ enum class SymmetryGen : int {
 // Maps an outer-face move index (0..17, URFDLB x power 1..3) under conjugation by s.
 [[nodiscard]] int conjugate_outer_move(int outer_move_index, int sym_index) noexcept;
 
-// Conjugates a sequence of outer-face moves in the given cube frame by symmetry s.
+// The same for complete cubes, center orientations included. The holding stays.
+[[nodiscard]] CubeState conjugate_cube(const CubeState &state, int sym_index) noexcept;
+[[nodiscard]] CubeState inverse_cube(const CubeState &state) noexcept;
+
+// Conjugates a sequence of any moves, started in the given cube frame, by symmetry s.
 [[nodiscard]] std::vector<Move> conjugate_moves(std::span<const Move> moves, std::uint8_t frame, int sym_index);
 
 // 48-bit mask of symmetries s in 0..47 satisfying conjugate_cubie(state, s) == state.
@@ -43,6 +51,10 @@ enum class SymmetryGen : int {
 // (and across all 48 conjugates of inverse(state) when include_inverse is true).
 [[nodiscard]] std::array<std::uint8_t, 40> canonical_isomorphism_key(const CubieState &state,
                                                                      bool include_inverse = false) noexcept;
+
+// The same for complete cubes; without `centers` their orientations are ignored.
+[[nodiscard]] std::array<std::uint8_t, 46> isomorphism_key(const CubeState &state, bool centers,
+                                                           bool include_inverse = false) noexcept;
 
 [[nodiscard]] bool is_isomorphic(const CubieState &a, const CubieState &b,
                                  bool include_inverse = false) noexcept;

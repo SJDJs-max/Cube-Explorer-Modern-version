@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -13,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 EXE = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "build/release/src/engine/CubeExplorerEngine.exe"
 WORK = ROOT / "cache/engine-integration"
 WORK.mkdir(parents=True, exist_ok=True)
+VERSION = re.search(r"project\(\w+ VERSION ([\d.]+)", (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")).group(1)
 checks = 0
 
 def require(condition, message):
@@ -77,21 +79,26 @@ class Client:
 # removes those older than the retention period at startup and keeps fresh ones.
 JOBS = WORK / "jobs"
 JOBS.mkdir(parents=True, exist_ok=True)
-stale_probe = JOBS / "retention-probe-stale.jsonl"
-fresh_probe = JOBS / "retention-probe-fresh.json"
-stale_probe.write_text("{}\n", encoding="utf-8")
-fresh_probe.write_text("{}", encoding="utf-8")
+stale_probe = JOBS / "00000000-0000-4000-8000-000000000001.jsonl"
+fresh_probe = JOBS / "00000000-0000-4000-8000-000000000002.json"
+fresh_partner = fresh_probe.with_suffix(".jsonl")  # old itself, but its job is not
+foreign_probe = JOBS / "retention-probe-notes.json"
+for probe in (stale_probe, fresh_probe, fresh_partner, foreign_probe):
+    probe.write_text("{}\n", encoding="utf-8")
 old_time = time.time() - 30 * 86400
-os.utime(stale_probe, (old_time, old_time))
+for probe in (stale_probe, fresh_partner, foreign_probe):
+    os.utime(probe, (old_time, old_time))
 
 client = Client()
 try:
     capabilities = client.call("capabilities")
     require(capabilities["job_retention_days"] == 7 and capabilities["pruned_job_files"] >= 1,
             f"job retention not reported: {capabilities.get('job_retention_days')}, {capabilities.get('pruned_job_files')}")
-    require(not stale_probe.exists() and fresh_probe.exists(), "startup pruning must remove only old job files")
-    fresh_probe.unlink()
-    require(capabilities["version"] == "0.3.1", "engine release version mismatch")
+    require(not stale_probe.exists() and fresh_probe.exists() and fresh_partner.exists(), "startup pruning must remove only old jobs")
+    require(foreign_probe.exists(), "startup pruning removed a file that is not a job")
+    for probe in (fresh_probe, fresh_partner, foreign_probe):
+        probe.unlink()
+    require(capabilities["version"] == VERSION, "engine release version mismatch")
     require(capabilities["formula_rotation_cost"] == 0, "wrong rotation cost")
     require(set(capabilities["modes"]) == {"two_phase", "optimal", "formula", "template"}, "mode capability mismatch")
     require(capabilities["formula_defaults"] == {"min_turns": 0, "max_turns": -1, "max_results": 0, "time_limit_ms": 0, "node_limit": 0},
@@ -117,6 +124,93 @@ try:
     client.call("validate", expect_error=True, request={"mode": "formula", "scramble": "R", "max_turns": -2})
     client.call("validate", expect_error=True, request={"mode": "formula", "scramble": "R", "use_triple_search": True})
     client.call("validate", expect_error=True, request={"mode": "optimal", "scramble": "R", "use_triple_search": True})
+
+    conflicting = {"cp": [-1]*8, "co": [3]*4 + [6]*4, "ep": [-1]*12, "eo": [-1]*12}
+    client.call("validate", expect_error=True, request={"mode": "formula", "pattern": conflicting})
+    deep = {"mode": "formula", "scramble": "D", "allowed_moves": ["R", "U"], "modulo_u": False,
+            "heuristic": "none", "memoize_dead_ends": False, "min_turns": 2147483647, "max_turns": 2147483647}
+    guard = client.call("submit", items=[deep, {**deep, "node_limit": 50000}])["job_id"]
+    protected, capped = client.wait(guard)["items"]
+    require(protected["stop_reason"] == "resource_limit" and not protected["summary"]["search_complete"],
+            "Deep search must report its resource stop, never claim exhaustion")
+    require(capped["stop_reason"] == "node_limit" and capped["summary"]["nodes"] == 50000,
+            "Node budget must still work for very deep requests")
+
+    if os.name == "nt":
+        import ctypes
+
+        def handles():
+            count = ctypes.c_ulong()
+            handle = ctypes.c_void_p(int(client.process._handle))
+            require(ctypes.windll.kernel32.GetProcessHandleCount(handle, ctypes.byref(count)), "Read handle count")
+            return count.value
+
+        # Completed and all-invalid jobs must not keep a writer per job.
+        before = handles()
+        for n in range(24):
+            spec = {"mode": "formula", "scramble": "", "max_turns": 0, "memoize_dead_ends": False}
+            finished = client.call("submit", items=[spec if n % 2 else {"mode": "unknown"}])["job_id"]
+            require(not client.wait(finished)["persistence_error"], "Unexpected snapshot error")
+        require(handles() <= before + 6, "Result handles accumulated across completed jobs")
+        require(client.call("results", job_id=finished)["available"] == 1, "Cannot page a closed result file")
+
+        # Holding the old file without delete sharing prevents an atomic replace.
+        running = client.call("submit", items=[{**deep, "allowed_moves": ["R","U","F"],
+                                                "min_turns": 1, "max_turns": -1}])["job_id"]
+        snapshot = JOBS / (running + ".json")
+        original = snapshot.read_bytes()
+        with snapshot.open("rb"):
+            client.call("cancel", job_id=running)
+            failed_save = client.wait(running)
+            require(failed_save["persistence_error"] and snapshot.read_bytes() == original,
+                    "Failed snapshot replacement hid the error or destroyed the previous state")
+        # The engine retries by itself once the file is free again.
+        deadline = time.monotonic() + 10
+        while client.call("status", job_id=running)["persistence_error"]:
+            require(time.monotonic() < deadline, "Snapshot retry did not recover")
+            time.sleep(0.05)
+        require(json.loads(snapshot.read_text(encoding="utf-8"))["done"], "Recovered snapshot is incomplete")
+
+    # A stray control byte is a bad request, not the end of the session.
+    client.process.stdin.write("\x1a\n")
+    client.process.stdin.flush()
+    stray = client.queue.get(timeout=30)
+    require(isinstance(stray, dict) and not stray["ok"], "Ctrl-Z byte ended the session")
+    # Unnamed items never collide with a caller's own ids.
+    quick = {"mode": "formula", "scramble": "", "max_turns": 0}
+    ids = client.call("submit", items=[{**quick, "id": "1"}, quick, {**quick, "id": "item-1"}])["item_ids"]
+    require(ids == ["1", "item-item-1", "item-1"], f"Default item ids collide: {ids}")
+    client.call("submit", expect_error=True, items=[{**quick, "id": "1"}, {**quick, "id": "1"}])
+    # An empty item_id must not cancel the whole batch.
+    open_ended = {**deep, "allowed_moves": ["R", "U", "F"], "min_turns": 1, "max_turns": -1}
+    keep = client.call("submit", items=[{**quick, "id": "a"}, {**quick, "id": "b"}, {**open_ended, "id": "c"}], parallelism=1)["job_id"]
+    client.call("cancel", expect_error=True, job_id=keep, item_id="")
+    deadline = time.monotonic() + 10
+    while [i["state"] for i in client.call("status", job_id=keep)["items"]] != ["completed", "completed", "running"]:
+        require(time.monotonic() < deadline, "Items did not reach the expected states")
+        time.sleep(0.02)
+    # The saved state catches up although the last item keeps running.
+    while [i["state"] for i in json.loads((JOBS / (keep + ".json")).read_text(encoding="utf-8"))["items"]][:2] != ["completed"] * 2:
+        require(time.monotonic() < deadline, "Delayed snapshot was never written")
+        time.sleep(0.05)
+    client.call("cancel", job_id=keep)
+    client.wait(keep)
+
+    # Three rows of about 3 MiB each: pages must stay below a client's line limit.
+    one_corner = {"cp": [-1]*8, "co": [1] + [-1]*7, "ep": [-1]*12, "eo": [-1]*12}
+    big = client.call("submit", items=[{"id": "x" * (3 << 20), "mode": "formula", "pattern": one_corner,
+                                        "move_symbols": "RUF", "max_turns": 5, "max_results": 3}])["job_id"]
+    total = client.wait(big)["result_count"]
+    require(total == 3, "Expected three oversized rows")
+    cursor, pages = 0, 0
+    while True:
+        page = client.call("results", job_id=big, cursor=cursor)
+        require(len(page["results"]) == page["next_cursor"] - cursor >= 1, "Short page lost its cursor")
+        require([row["sequence"] for row in page["results"]] == list(range(cursor, page["next_cursor"])), "Page order")
+        cursor, pages = page["next_cursor"], pages + 1
+        if not page["has_more"]:
+            break
+    require(cursor == total and pages == 3, "Oversized rows must be split over pages without loss")
 
     batch = [
         {"id": "ordinary-u", "mode": "two_phase", "scramble": "U"},
@@ -180,6 +274,18 @@ try:
     for name in ("optimal-candidate", "optimal-gen-candidate"):
         require(not by_item[name][0]["optimality_proven"] and by_item[name][0]["turns"] == 4, "budget candidate falsely marked optimal")
         require(states[name]["stop_reason"] == "node_limit" and not states[name]["summary"]["optimality_proven"], "candidate stop/proof summary mismatch")
+    # What a result claims about its final cube must be a valid input again.
+    ends = [{"id": f"{mode}-{direction}-{word}", "mode": mode, "direction": direction, "scramble": word}
+            for mode in ("two_phase", "optimal") for direction in ("solve", "generate")
+            for word in [face + power for face in "URFDLB" for power in ("", "2", "'")] + ["x R", "x2 R U"]]
+    ends_job = client.call("submit", items=ends, parallelism=4)["job_id"]
+    client.wait(ends_job)
+    for row in client.call("results", job_id=ends_job, limit=len(ends))["results"]:
+        final = row["solution"]["terminal"]
+        known = "-generate-" in row["item_id"]
+        require(all((value >= 0) == known for value in final["center_ori"]), f"{row['item_id']}: wrong center knowledge")
+        again = client.call("validate", request={"mode": "formula", "pattern": final})
+        require(again["facelets"] == row["solution"]["terminal_facelets"], f"{row['item_id']}: final cube changed")
     persisted = [json.loads(line) for line in Path(page["result_file"]).read_text(encoding="utf-8").splitlines()]
     require(persisted == rows, "persisted results disagree with returned rows")
     client.call("results", expect_error=True, job_id=job, cursor=len(rows) + 1)

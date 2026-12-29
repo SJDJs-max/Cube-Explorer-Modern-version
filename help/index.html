@@ -110,6 +110,13 @@
 <p>同时，模式数据库缓存会根据当前机器物理内存自动设定安全上限，防止内存暴涨。每条输出公式都会经过独立的 54 贴纸几何模拟器逐条回放验证。</p>
 </section>
 
+<section id="original"><h2>对称编辑器、计步方式与 Web 服务器</h2>
+<p>“运行 → 对称编辑器”对应原版的对称编辑页：选择 33 种对称类型之一，或在图标中逐个点选对称；右键图标可设为反对称，或把该对称应用到选中的魔方。“每面颜色数”“跨棱连续”“恰好此对称”等条件与原版一致，结果直接加入主窗口。结果行右键可“传送对称到对称编辑器”。</p>
+<p>“选项 → 允许中层转动”使 M / E / S 计 1 步，“选项 → 按 90° 计步（QTM）”使半转计 2 步，两者可以同时启用。二阶段与最优求解都按所选方式计步，步数后缀分别为 <code>f</code>、<code>s</code>、<code>q</code>、<code>sq</code>。切换前需先清空主窗口；首次使用某种方式时会用几秒生成剪枝表。含中层转动的公式末尾可能带整体转体，用来恢复原来的握法。</p>
+<p>启用“使用中心方向约束”并填写完整魔方时，方式一会连同六个中心的方向一起复原。若要忽略其中几个中心，在“编辑中心方向”里设为“不约束”，此时使用公式窗口求解。</p>
+<p>“选项 → Web 服务器”启用后，可在浏览器地址栏输入 <code>http://localhost:8081/?</code> 加 54 个贴纸（URFDLB 顺序）求解并返回公式；<code>?getLast</code> 返回最后一条公式，<code>?clear</code> 直接清空主窗口。默认只接受本机访问。原版的摄像头命令不可用。</p>
+</section>
+
 <section id="mcp"><h2>AI / MCP 批量调用</h2>
 <p><code>mcp/CubeExplorerMcp.exe</code> 是本地 stdio MCP 服务，通过常驻 <code>CubeExplorerEngine.exe</code> 调用本机 C++ 求解核心，无需外部 API Key。根目录的 <code>mcp-config.json</code> 已预填路径，支持 <code>get_capabilities</code>、<code>validate_cube</code>、<code>apply_moves</code>、<code>submit_solve</code>、<code>validate_templates</code>、<code>submit_templates</code>、<code>get_job</code>、<code>get_results</code>、<code>cancel_job</code>。详细协议见 <a href="../docs/MCP.md">MCP 接口说明</a>。</p>
 </section>

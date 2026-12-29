@@ -22,6 +22,9 @@ for line in sys.stdin:
     if request["op"] == "malformed":
         print("not JSON", flush=True)
         continue
+    if request["op"] == "stall":
+        time.sleep(request["seconds"])  # Stops reading its input meanwhile.
+        continue
     if request["op"] == "shutdown":
         respond(request)
         break

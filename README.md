@@ -72,6 +72,7 @@
 - **自定义快捷键**：`选项 → 快捷键设置` 支持自由绑定快捷键并检测冲突（默认 `Ctrl+Enter` 全局直接应用公式、`Ctrl+Shift+Enter` 应用逆公式、`F2` 切换视角、`F5/F6` 求解/生成等）。
 - **常用速拧预设模板**：主界面一键加载 **ZBLS**（顶层全灰 + 顶层 4 棱 Ctrl 朝向标记）、**OLL**、**F2L**、**OLLCP / COLL**。
 - **Cross 快速求解弹窗**：默认白底（可自由切换 6 种底色），以**三色色块 + 具体颜色 Pair（如 `白-蓝红 Pair`）**直观勾选 0–4 组 F2L Pair（覆盖 Cross / XC / XXC / XXXC / 完整 F2L），并默认联动「起手预旋转」与底面 D 锁定。
+- **原版功能补齐**：对称编辑器（33 种类型与反对称）、中层步 / 四分之一转计步、连同中心方向求解、浏览器地址栏求解的 Web 服务器。
 
 ### 5. CPU / 内存保护与 AI（MCP）接口
 - **三档性能模式**：`选项 → 性能模式` 提供 **静音（50% 核） / 均衡（默认，留核 + 低优先级防卡顿） / 全速（满核）**，并按可用物理内存自动调节剪枝表缓存上限。
@@ -143,7 +144,7 @@ CubeExplorer-Modern/
 # 1. 首次准备便携工具链（CMake / Ninja / MinGW / Qt 6 / Python）
 .\scripts\bootstrap.ps1
 
-# 2. 编译 Release 并运行全部 15 套 CTest + 引擎集成 + UI 冒烟 + MCP 测试
+# 2. 编译 Release 并运行全部 CTest + 引擎集成 + UI 冒烟 + MCP 测试
 .\scripts\build.ps1 -Test
 
 # 3. 打包无版本号便携发布目录（dist/CubeExplorerModern 与 dist/CubeExplorerModern-win64.zip）

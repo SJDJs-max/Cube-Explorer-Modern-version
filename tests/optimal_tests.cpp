@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <filesystem>
@@ -10,6 +11,7 @@
 #include <queue>
 #include <random>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
 
 namespace {
@@ -150,6 +152,67 @@ int main() {
             cube::OptimalOptions opt8;opt8.max_moves=8;opt8.max_threads=2;
             auto r8=solver.solve(sym8,opt8);verify(sym8,r8);
             require(r8.optimality_proven && r8.solution.turn_count<=8,"Parallel symmetry-pruned optimal failed");
+        }
+        // Depth 13+ exercises the parallel backward scan of the exact corner table.
+        // The node-limited serial search bypasses that table and supplies an independent distance.
+        {
+            cube::OptimalOptions deep;
+            deep.max_moves = 14;
+            deep.node_limit = 100'000'000;
+            const auto reference = solver.solve(difficult, deep);
+            verify(difficult, reference);
+            require(reference.optimality_proven && reference.solution.turn_count == 14,
+                    "Unexpected serial reference distance for deep search");
+            deep.node_limit = 0;
+            deep.max_threads = 4;
+            const auto parallel = solver.solve(difficult, deep);
+            verify(difficult, parallel);
+            require(parallel.optimality_proven && parallel.solution.turn_count == reference.solution.turn_count,
+                    "Corner pruning changed the optimal distance");
+        }
+        {
+            const auto hard = cube::apply(cube::CubeState{}, cube::parse_moves(
+                "R U2 F L2 D B' R2 F' D2 L U B2 R' F2 U' L2 B D R2 F"));
+            cube::OptimalOptions deep;
+            deep.max_threads = 4;
+            deep.time_limit = std::chrono::seconds(5);
+            std::stop_source stop;
+            const auto parent = std::this_thread::get_id();
+            std::atomic_flag busy{};
+            std::atomic<bool> overlap = false;
+            int ticks = 0;
+            std::uint64_t last = 0;
+            bool monotonic = true;
+            const auto result = solver.solve(hard, deep, stop.get_token(), [&](const auto& p) {
+                if (busy.test_and_set()) { overlap = true; return; }
+                monotonic &= last <= p.nodes;
+                last = p.nodes;
+                if (std::this_thread::get_id() != parent) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    if (++ticks == 2) stop.request_stop();
+                }
+                busy.clear();
+            });
+            require(!overlap && monotonic && last <= result.nodes, "Concurrent or nonmonotonic optimal progress");
+            require(ticks >= 2 && result.stop_reason == cube::OptimalStop::cancelled,
+                    "Multiple worker progress ticks must support cancellation");
+        }
+        {
+            // Exceptions of any type from a worker's progress report reach the caller.
+            struct ReportError {};
+            const auto hard = cube::apply(cube::CubeState{}, cube::parse_moves(
+                "R U2 F L2 D B' R2 F' D2 L U B2 R' F2 U' L2 B D R2 F"));
+            cube::OptimalOptions deep;
+            deep.max_threads = 4;
+            deep.time_limit = std::chrono::seconds(5);
+            const auto parent = std::this_thread::get_id();
+            bool caught = false;
+            try {
+                (void)solver.solve(hard, deep, {}, [&](const auto&) {
+                    if (std::this_thread::get_id() != parent) throw ReportError{};
+                });
+            } catch (const ReportError&) { caught = true; }
+            require(caught, "Worker progress exception was lost");
         }
         std::cout<<"PASS optimal search: "<<checks<<" checks, "<<states.size()<<" exhaustive BFS states through depth 4.\n";
         return 0;

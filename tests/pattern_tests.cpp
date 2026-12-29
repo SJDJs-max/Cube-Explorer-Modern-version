@@ -1,8 +1,11 @@
 #include "cube/pattern.hpp"
 #include <algorithm>
+#include <atomic>
 #include <iostream>
+#include <limits>
 #include <set>
 #include <stdexcept>
+#include <thread>
 
 using namespace cube;
 namespace {
@@ -45,6 +48,235 @@ void verified(const PatternRequest& r, const PatternReport& report) {
 
 int main() {
     try {
+        {
+            // D displaces DBL, untouched by R, U and F. The tree has exactly
+            // 1 + 6 * (1 + 4 + ... + 4^7) nodes with no terminal shortcuts.
+            auto r = request("D", "R R' U U' F F'", 8);
+            r.modulo_u = false;
+            r.min_turns = 8;
+            for (auto limit : {100000, 131000, 131070, 131071, 131072}) {
+                r.max_nodes = limit;
+                const auto report = enumerate_pattern(r);
+                require(report.nodes == std::min<std::uint64_t>(limit, 131071), "Parallel node budget drift");
+                require(report.stop == (limit < 131071 ? PatternStop::NodeLimit : PatternStop::Exhausted),
+                        "Incorrect stop reason at exact parallel budget boundary");
+            }
+            r.allowed_moves = parse_moves("R U");
+            r.min_turns = r.max_turns = 5000;
+            r.max_nodes = 0;
+            const auto deep = enumerate_pattern(r);
+            require(deep.exhausted() && deep.nodes == 10001 && deep.completed_depth == 5000,
+                    "Deep explicit traversal lost a path or failed to unwind");
+            r.min_turns = r.max_turns = std::numeric_limits<int>::max();
+            r.max_nodes = 50000;
+            const auto capped = enumerate_pattern(r);
+            require(capped.stop == PatternStop::NodeLimit && capped.nodes == 50000, "Deep budget was ignored");
+            r.max_nodes = 0;
+            const auto resource = enumerate_pattern(r);
+            require(resource.stop == PatternStop::ResourceLimit && resource.completed_depth == -1 &&
+                    pattern_stop_name(resource.stop) == "resource_limit", "Depth protection claimed exhaustion");
+            int polls = 0;
+            r.cancelled = [&] { return ++polls > 10; };
+            require(enumerate_pattern(r).stop == PatternStop::Cancelled, "Deep traversal ignored cancellation");
+        }
+        {
+            // Compare a full streamed layer with an independent serial run.
+            PatternRequest r;
+            r.pattern.co[0] = 1;
+            r.allowed_moves = parse_moves("R R2 R' U U2 U' F F2 F'");
+            r.modulo_u = r.deduplicate_commuting = r.memoize_dead_ends = false;
+            r.heuristic = PatternHeuristic::None;
+            r.min_turns = r.max_turns = 6;
+            r.max_nodes = 99999;
+            const auto serial = enumerate_pattern(r);
+            require(serial.exhausted() && serial.results > 1000, "Dense serial reference did not complete");
+            r.collect_solutions = false;
+            r.max_nodes = 0;
+            std::size_t index = 0;
+            auto compare = [&](const PatternSolution& sol) {
+                const auto& ref = serial.solutions.at(index++);
+                require(sol.moves == ref.moves && sol.terminal == ref.terminal && sol.verified &&
+                        sol.turn_cost == ref.turn_cost && sol.optimality_proven == ref.optimality_proven,
+                        "Parallel output lost order or changed a solution");
+            };
+            const auto stream = enumerate_pattern(r, compare);
+            require(stream.exhausted() && stream.solutions.empty() && index == serial.results &&
+                    stream.results == index && stream.nodes == serial.nodes, "Stream lost or duplicated output");
+            index = 0;
+            r.max_results = 777;
+            const auto first = enumerate_pattern(r, compare);
+            require(first.stop == PatternStop::ResultLimit && index == 777, "Result cap changed the prefix");
+            r.max_results = 0;
+            r.min_turns = r.max_turns = 9;
+            r.max_nodes = 10000000;
+            std::atomic<std::size_t> calls = 0;
+            r.cancelled = [&] { return calls >= 5000; };
+            const auto stopped = enumerate_pattern(r, [&](const auto&) { ++calls; });
+            require(stopped.stop == PatternStop::Cancelled && calls == 5000 && stopped.results == calls,
+                    "Dense stream cancellation lost the published prefix");
+        }
+        for (auto pre : {PatternPreRotation::YOnly, PatternPreRotation::All24}) {
+            // The ordinary y closure reaches y' via y y y. A direct pre-rotation
+            // must still be available when the rotation budget is one.
+            auto r = request("F", "R' y", 1);
+            r.modulo_u = false;
+            r.pre_rotation = pre;
+            r.require_d_on_d = true;
+            r.max_rotations = 1;
+            const auto report = enumerate_pattern(r); verified(r, report);
+            require(ordered_words(report) == std::vector<std::string>{"y' R'"},
+                    "Ordinary rotation shadowed a shorter pre-rotation");
+            r.max_rotations = -1;
+            r.max_symbol_uses[move_names.find('y')] = 1;
+            const auto limited = enumerate_pattern(r); verified(r, limited);
+            require(ordered_words(limited) == ordered_words(report), "Per-axis cap lost a legal pre-rotation");
+            r.max_rotations = 0;
+            require(enumerate_pattern(r).results == 0, "Pre-rotation bypassed the rotation budget");
+        }
+        {
+            // y = y' y' y' = z2 y' z2. When y may appear only twice, the longer
+            // way round must stay available between two paid turns.
+            auto r = request("L R'", "R B' y' z2", 2);
+            r.require_d_on_d = true;
+            r.modulo_u = false;
+            r.max_rotations = 3;
+            r.max_symbol_uses[move_names.find('y')] = 2;
+            for (bool memo : {false, true}) {
+                r.memoize_dead_ends = memo;
+                const auto report = enumerate_pattern(r); verified(r, report);
+                require(ordered_words(report) == std::vector<std::string>{"R z2 y' z2 B'"},
+                        "A per-axis cap hid the only affordable rotation word");
+            }
+            // Both words fit: only the preferred spelling is listed.
+            r.max_symbol_uses[move_names.find('y')] = 3;
+            const auto both = ordered_words(enumerate_pattern(r));
+            require(both == std::vector<std::string>{"R y' y' y' B'"}, "Equivalent rotation words were both listed");
+            r.max_symbol_uses[move_names.find('y')] = -1;
+            require(!both.empty() && both == ordered_words(enumerate_pattern(r)),
+                    "A cap that is never reached changed the results");
+        }
+        {
+            // L leaves a solved cube tilted by an earlier z; turning it upright
+            // is the goal. Formulas running past it must be skipped, not fail.
+            auto r = request("L L2", "D D2 D' L L2 L' z", 3);
+            r.modulo_u = false;
+            r.require_d_on_d = true;
+            for (bool memo : {false, true}) {
+                r.memoize_dead_ends = memo;
+                const auto report = enumerate_pattern(r); verified(r, report);
+                require(report.exhausted() && report.results > 0, "Upright target aborted on a tilted intermediate goal");
+            }
+        }
+        {
+            // A formula ends with a turn. Rotating the finished cube upright
+            // afterwards does not count, neither as a result nor in replay.
+            for (auto direction : {PatternDirection::Solve, PatternDirection::Generate}) {
+                auto r = request(direction == PatternDirection::Solve ? "F" : "F'", "U' x x' R R'", 1);
+                r.direction = direction;
+                r.modulo_u = false;
+                r.require_d_on_d = true;
+                require(enumerate_pattern(r).results == 0, "A trailing rotation replaced the bottom-center requirement");
+                const auto word = parse_moves("x U' x'");
+                require(!verify_pattern_solution(r, {word, 1, 2, 0, apply_pattern(pattern_start(r), word)}),
+                        "Replay accepts a trailing rotation the search never returns");
+            }
+        }
+        {
+            // Finite groups stay cheap past the depth where the search moves to
+            // the heap only if failed prefixes are remembered there as well.
+            auto r = request("D", "M2 E2 S2 x", 160);
+            r.modulo_u = r.forbid_consecutive_same_symbol = false;
+            r.memoize_dead_ends = true;
+            r.heuristic = PatternHeuristic::None;
+            r.max_nodes = 20'000'000;
+            const auto report = enumerate_pattern(r);
+            require(report.exhausted() && report.results == 0 && report.completed_depth == 160,
+                    "Deep search stopped reusing dead prefixes");
+            // The same traversal must keep every formula.
+            r = request("R", "R U", 131);
+            r.min_turns = 129;
+            r.modulo_u = r.forbid_consecutive_same_symbol = r.deduplicate_commuting = false;
+            r.max_symbol_uses[move_names.find('U')] = 1;
+            r.memoize_dead_ends = false;
+            const auto plain = ordered_words(enumerate_pattern(r));
+            r.memoize_dead_ends = true;
+            require(plain == ordered_words(enumerate_pattern(r)), "Deep dead-end reuse changed the results");
+        }
+        {
+            auto r = request("y z' R U", "R U", 2);
+            r.pattern.frame = 0;
+            r.direction = PatternDirection::Generate;
+            r.modulo_u = false;
+            r.pre_rotation = PatternPreRotation::All24;
+            r.max_symbol_uses[move_names.find('x')] = 0;
+            const auto report = enumerate_pattern(r); verified(r, report);
+            const auto words = ordered_words(report);
+            require(std::ranges::find(words, "y z' R U") != words.end(),
+                    "An unavailable x rotation shadowed the equivalent y z' pre-rotation");
+        }
+        {
+            auto r = request("U D", "R' L' y y2 y'", 2);
+            r.modulo_u = false;
+            r.deduplicate_commuting = false;
+            r.pre_rotation = PatternPreRotation::All24;
+            const auto plain = enumerate_pattern(r); verified(r, plain);
+            const auto expected = ordered_words(plain);
+            require(expected.size() == 32 && std::ranges::find(expected, "z R' L'") != expected.end(),
+                    "Missing reference paths in the tilted U/D orbit");
+            r.memoize_dead_ends = true;
+            for (auto heuristic : {PatternHeuristic::None, PatternHeuristic::Standard, PatternHeuristic::Strong}) {
+                r.heuristic = heuristic;
+                for (bool quotient : {false, true}) {
+                    r.quotient_free_rotations = quotient;
+                    const auto actual = enumerate_pattern(r); verified(r, actual);
+                    require(ordered_words(actual) == expected, "Rotation quotient lost pre-rotated paths");
+                }
+            }
+        }
+        {
+            // Multiple frontier tasks force the ordered worker flush on multicore hosts.
+            auto r = request("R U F U R", "R R' U U' F F'", 5);
+            r.min_turns = 5;
+            r.modulo_u = false;
+            r.collect_solutions = false;
+            bool caught = false;
+            struct PublishError : std::runtime_error { using std::runtime_error::runtime_error; };
+            try {
+                (void)enumerate_pattern(r, [](const auto&) { throw PublishError("publish failure"); });
+            } catch (const PublishError& error) {
+                caught = std::string_view(error.what()) == "publish failure";
+            }
+            require(caught, "Worker callback error did not reach the caller intact");
+            const auto retry = enumerate_pattern(r);
+            require(retry.exhausted() && retry.results == 1, "Search after callback failure did not recover");
+            r.collect_solutions = true;
+            std::vector<std::string> published;
+            const auto collected = enumerate_pattern(r, [&](const PatternSolution& s) {
+                published.push_back(format_moves(s.moves));
+            });
+            verified(r, collected);
+            require(published == ordered_words(collected) && published == std::vector<std::string>{"R' U' F' U' R'"},
+                    "Ordered publication changed the collected actions");
+        }
+        {
+            // A cold, multi-bound request starts table builders even on a
+            // single-core host. Fail only inside the preparation workers.
+            auto r = request("R U", "R R' U U' B2", 2);
+            r.modulo_u = false;
+            r.heuristic = PatternHeuristic::Standard;
+            struct BuildError {};
+            r.cancelled = [caller = std::this_thread::get_id()] {
+                if (std::this_thread::get_id() != caller) throw BuildError{};
+                return false;
+            };
+            bool caught = false;
+            try { (void)enumerate_pattern(r); }
+            catch (const BuildError&) { caught = true; }
+            require(caught, "Preparation worker failed to propagate a non-standard exception");
+            r.cancelled = {};
+            const auto retry = enumerate_pattern(r); verified(r, retry);
+            require(retry.results == 1, "Failed table preparation poisoned the cache");
+        }
         for (auto scramble : {"", "U", "U2", "U'"}) {
             auto r = request(scramble, "R R' U U' x y z", 3);
             auto report = enumerate_pattern(r);
@@ -120,6 +352,33 @@ int main() {
             require(pruned2.solutions.empty(), "Pruned search synthesized banned F2 via F B F");
             PatternSolution fake_fbf{parse_moves("F B' F"), 3, 0, 0, apply_pattern(r2.pattern, parse_moves("F B' F"))};
             require(!verify_pattern_solution(r2, fake_fbf), "Verifier accepted F B' F synthesizing banned F2");
+
+            // The same holds across several coaxial turns and across rotations.
+            for (auto [target, moves, turns] : {std::tuple{"F2", "F z", 2}, {"F B S F", "F B S", 4}, {"F2 y2", "F y2", 2}}) {
+                auto longer = request(target, moves, turns);
+                longer.modulo_u = false;
+                for (auto direction : {PatternDirection::Solve, PatternDirection::Generate}) {
+                    longer.direction = direction;
+                    const auto report = enumerate_pattern(longer); verified(longer, report);
+                    for (const auto& s : report.solutions)
+                        require(std::ranges::count(s.moves, 'F', &Move::symbol) < 2,
+                                "Banned F2 was assembled over a longer coaxial run");
+                }
+            }
+            auto three = request("F'", "F F2 z", 3); // F z F z F makes the disabled F'
+            three.modulo_u = false;
+            for (const auto& s : enumerate_pattern(three).solutions)
+                require(std::ranges::count(s.moves, 'F', &Move::symbol) < 2, "Banned F' was assembled from three turns");
+            // Turns of different layers, or a permitted sum, are not affected.
+            auto two_layers = request("F2 y2", "F y2 B", 2);
+            two_layers.modulo_u = false;
+            two_layers.pattern = pattern_from_cube(cube::apply(CubeState{}, parse_moves("F' y2 F'")));
+            const auto kept = enumerate_pattern(two_layers); verified(two_layers, kept);
+            require(std::ranges::count(ordered_words(kept), "F y2 F") == 1, "F y2 F turns two layers and must stay");
+            auto permitted = request("F2", "F F2 z", 2);
+            permitted.modulo_u = false;
+            const auto sums = enumerate_pattern(permitted); verified(permitted, sums);
+            require(std::ranges::count(ordered_words(sums), "F z F") == 1, "F z F must stay while F2 is enabled");
         }
         for (auto scramble : {"r U", "M U", "l R r", "R U R'", "F2 R' U", "x R U"}) {
             auto r = request(scramble, "R R2 R' U U2 U' r r2 r' M M2 M' x x'", 3);

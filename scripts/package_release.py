@@ -21,7 +21,7 @@ def archive_files(output: Path, paths: list[Path], relative_to: Path) -> None:
 
 for directory in ("help", "docs", "tables"):
     copy_tree(ROOT / directory, DIST / directory)
-for name in ("README.md", "LICENSE", "NOTICE.txt"):
+for name in ("README.md", "README.en.md", "LICENSE", "NOTICE.txt"):
     shutil.copy2(ROOT / name, DIST / name)
 shutil.copy2(ROOT / "mcp/README.md", DIST / "docs/MCP.md")
 (DIST / "docs/validation").mkdir(exist_ok=True)
@@ -117,7 +117,7 @@ config = {"mcpServers": {"cube-explorer": {
 
 # Include the complete application source plus input data required to rebuild.
 # Tools can be reconstructed from the locked portable bootstrap instructions.
-source_files = [ROOT / name for name in ("CMakeLists.txt", "README.md", "NOTICE.txt", "LICENSE", "AGENTS.md", ".gitignore", ".clang-format")]
+source_files = [ROOT / name for name in ("CMakeLists.txt", "README.md", "README.en.md", "NOTICE.txt", "LICENSE", "AGENTS.md", ".gitignore", ".clang-format")]
 for directory in ("include", "src", "assets", "tests", "scripts", "docs", "help", "tables"):
     source_files.extend(p for p in (ROOT / directory).rglob("*")
                         if p.is_file() and p.suffix not in {".png", ".pyc"}

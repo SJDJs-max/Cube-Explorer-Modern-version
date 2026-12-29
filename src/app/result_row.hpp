@@ -3,6 +3,7 @@
 #include "cube_canvas.hpp"
 #include "cube/optimal.hpp"
 #include "cube/symmetry.hpp"
+#include "cube/symmetry_search.hpp"
 #include "ui_i18n.hpp"
 #include "ui_icons.hpp"
 #include <QClipboard>
@@ -13,6 +14,8 @@ class ResultRow final : public QFrame {
     PatternState input_;
     bool formula_ = false, generate_ = false, busy_ = false, selected_ = false;
     int number_ = 0;
+    TurnMetric metric_ = TurnMetric::Face;
+    CubePart part_ = CubePart::All; // pieces the pattern is about
     std::optional<ResultData> ordinary_, optimal_;
     std::vector<std::string> excluded_;
     std::jthread worker_;
@@ -20,7 +23,7 @@ class ResultRow final : public QFrame {
     double uiScale_ = 1.0;
     CubeCanvas *thumbnail_;
     QLabel *numberLabel_, *formulaLabel_, *nameLabel_;
-    QString statusText_ = "状态：尚未运行";
+    UiText statusText_{"状态：尚未运行", "Status: Idle"};
     QLineEdit *name_;
     QCheckBox *optimalBox_;
     QToolButton *run_ = nullptr, *copy_ = nullptr, *direction_;
@@ -46,7 +49,7 @@ class ResultRow final : public QFrame {
         }
         return QIcon(image);
     }
-    void setStatus(QString status) {
+    void setStatus(UiText status) {
         statusText_ = std::move(status);
         render();
     }
@@ -81,7 +84,7 @@ class ResultRow final : public QFrame {
         if (onBusy)
             onBusy();
     }
-    void finish(std::uint64_t generation, QString status) {
+    void finish(std::uint64_t generation, UiText status) {
         post(generation, [this, status] {
             if (worker_.joinable())
                 worker_.join();
@@ -98,11 +101,48 @@ class ResultRow final : public QFrame {
         d.moves.assign(moves.begin(), moves.end());
         d.formula = false;
         d.generate = false;
-        d.turns = turn_count(moves);
+        d.turns = metric_length(moves, metric_);
         d.rotations = rotation_count(moves);
-        d.terminal = pattern_from_cube(cube::apply(input, moves));
+        d.terminal = pattern_from_cube(cube::apply(input, moves), centersOriented(input_));
         d.optimalityProven = proof;
         return d;
+    }
+    // Slice turns, quarter counting and oriented centers have their own solver.
+    bool needsMetricSolver() const {
+        return metric_ != TurnMetric::Face || centersOriented(input_);
+    }
+    void showInput() {
+        auto shown = input_;
+        if (part_ == CubePart::Edges) {
+            shown.cp.fill(-1);
+            shown.co.fill(-1);
+        } else if (part_ == CubePart::Corners) {
+            shown.ep.fill(-1);
+            shown.eo.fill(-1);
+        }
+        thumbnail_->setPattern(shown);
+    }
+    void transformInput(const CubeState &cube, bool invert, int symmetry, const UiText &status) {
+        const auto target = pattern_from_cube(cube, centersOriented(input_));
+        stopAndJoin();
+        auto ordinary = transformedResult(ordinary_, target, metric_, invert, symmetry);
+        auto optimal = transformedResult(optimal_, target, metric_, invert, symmetry);
+        std::vector<std::string> excluded;
+        excluded.reserve(excluded_.size());
+        for (const auto &formula : excluded_) {
+            auto moves = parse_moves(formula);
+            if (invert)
+                moves = cube::inverse(moves);
+            if (symmetry >= 0)
+                moves = conjugate_moves(moves, cube.frame, symmetry);
+            excluded.push_back(format_moves(moves));
+        }
+        input_ = target;
+        ordinary_ = std::move(ordinary);
+        optimal_ = std::move(optimal);
+        excluded_ = std::move(excluded);
+        showInput();
+        setStatus(status);
     }
     void updateCopyIcon() {
         if (!copy_)
@@ -170,9 +210,9 @@ class ResultRow final : public QFrame {
         if (!d) {
             if (copy_)
                 copy_->setVisible(false);
-            formulaLabel_->setText(statusText_);
-            formulaLabel_->setToolTip(statusText_);
-            setToolTip(statusText_);
+            formulaLabel_->setText(statusText_.text());
+            formulaLabel_->setToolTip(statusText_.text());
+            setToolTip(statusText_.text());
             layoutChildren();
             return;
         }
@@ -183,7 +223,7 @@ class ResultRow final : public QFrame {
         }
         const auto text = formatDisplayMoves(d->moves, d->formula);
         QString displayed = text + (text.isEmpty() ? "" : "  ") +
-                            QString("(%1f%2)").arg(d->turns).arg(d->optimalityProven ? "*" : "");
+                            lengthText(*d);
         if (d->formula && d->mcc >= 0.0)
             displayed += QString("  [MCC %1]").arg(d->mcc, 0, 'f', 1);
         formulaLabel_->setText(displayed);
@@ -194,8 +234,8 @@ class ResultRow final : public QFrame {
                                                    : trUi("已独立回放验证", "Independently verified"));
         if (d->formula && d->mcc >= 0.0)
             tip += QString(" · MCC %1").arg(d->mcc, 0, 'f', 1);
-        formulaLabel_->setToolTip(tip + "\n" + statusText_);
-        setToolTip(statusText_);
+        formulaLabel_->setToolTip(tip + "\n" + statusText_.text());
+        setToolTip(statusText_.text());
     }
 
   protected:
@@ -262,7 +302,7 @@ class ResultRow final : public QFrame {
         thumbnail_ = new CubeCanvas(true, this);
         thumbnail_->setView(CubeCanvas::View::Classic);
         thumbnail_->setDrawingMargin(0);
-        thumbnail_->setPattern(input_);
+        showInput();
         thumbnail_->setAttribute(Qt::WA_TransparentForMouseEvents);
         numberLabel_ = new QLabel(this);
         numberLabel_->setObjectName("muted");
@@ -271,27 +311,24 @@ class ResultRow final : public QFrame {
         direction_->setObjectName("resultDirection");
         direction_->setAutoRaise(true);
         direction_->setCursor(Qt::PointingHandCursor);
-        direction_->setToolTip("切换显示求解 / 生成公式");
         direction_->setEnabled(!formula_);
         formulaLabel_ = new QLabel(this);
         formulaLabel_->setObjectName("formulaText");
         formulaLabel_->setWordWrap(true);
         formulaLabel_->setAlignment(Qt::AlignLeft | Qt::AlignTop);
         formulaLabel_->setAttribute(Qt::WA_TransparentForMouseEvents);
-        nameLabel_ = new QLabel("名称：", this);
+        nameLabel_ = new QLabel(this);
         nameLabel_->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
         nameLabel_->setAttribute(Qt::WA_TransparentForMouseEvents);
         name_ = new QLineEdit(this);
         name_->setMaxLength(30);
-        optimalBox_ = new QCheckBox("最优", this);
+        optimalBox_ = new QCheckBox(this);
         optimalBox_->setVisible(!formula_);
-        optimalBox_->setToolTip("使用原版三轴下界的精确最优搜索；勾选后点击运行箭头");
         run_ = new QToolButton(this);
         run_->setObjectName("resultRun");
         run_->setAutoRaise(true);
         run_->setIconSize(QSize(24, 24));
         run_->setIcon(runIcon(false));
-        run_->setToolTip("继续寻找下一条公式");
         run_->setVisible(!formula_);
         copy_ = new QToolButton(this);
         copy_->setObjectName("resultCopy");
@@ -306,8 +343,9 @@ class ResultRow final : public QFrame {
             else if (onRun) {
                 if (wantsOptimal() && optimal_ && optimal_->optimalityProven &&
                     QMessageBox::question(
-                        this, "公式窗口",
-                        "当前公式已证明最优，继续搜索得到的下一条公式可能不再最优。是否继续？",
+                        this, trUi("继续搜索", "Find Next Solution"),
+                        trUi("当前公式已证明最优，继续搜索得到的下一条公式可能不再最优。是否继续？",
+                             "The maneuver already is optimal. If you proceed you may lose optimality. Proceed?"),
                         QMessageBox::Yes | QMessageBox::No) != QMessageBox::Yes)
                     return;
                 onRun();
@@ -340,8 +378,6 @@ class ResultRow final : public QFrame {
         run_->setToolTip(busy_ ? trUi("停止搜索", "Stop search") : trUi("继续寻找下一条公式", "Find next solution"));
         if (copy_ && !copiedFeedback_)
             copy_->setToolTip(trUi("复制当前公式", "Copy formula"));
-        if (!result() && (statusText_ == "状态：尚未运行" || statusText_ == "Status: Idle"))
-            statusText_ = trUi("状态：尚未运行", "Status: Idle");
         render();
     }
     void setUiScale(double scale) {
@@ -406,82 +442,46 @@ class ResultRow final : public QFrame {
             optimalBox_->setChecked(false);
             setSelected(false);
         }
-        thumbnail_->setPattern(input_);
-        setStatus(trUi("状态：尚未运行", "Status: Idle"));
+        part_ = CubePart::All;
+        showInput();
+        setStatus({"状态：尚未运行", "Status: Idle"});
     }
     void invertInput() {
         if (formula_)
-            throw std::invalid_argument("不完整魔方结果不能使用逆置换。");
-        auto inverted = completeCube(input_);
-        inverted.cubies = cube::inverse(inverted.cubies);
-        const auto target = pattern_from_cube(inverted);
-        stopAndJoin();
-        const auto transform = [&](std::optional<ResultData> data) {
-            if (data) {
-                data->moves = cube::inverse(data->moves);
-                const auto terminal = cube::apply(inverted, data->moves);
-                if (!is_solved(terminal) || !verify_sequence(inverted, data->moves, terminal))
-                    throw std::logic_error("逆置换公式回放验证失败");
-                data->target = target;
-                data->start = target;
-                data->terminal = pattern_from_cube(terminal);
-                data->turns = turn_count(data->moves);
-                data->rotations = rotation_count(data->moves);
-            }
-            return data;
-        };
-        auto ordinary = transform(ordinary_);
-        auto optimal = transform(optimal_);
-        std::vector<std::string> excluded;
-        excluded.reserve(excluded_.size());
-        for (const auto &formula : excluded_)
-            excluded.push_back(format_moves(cube::inverse(parse_moves(formula))));
-        input_ = target;
-        ordinary_ = std::move(ordinary);
-        optimal_ = std::move(optimal);
-        excluded_ = std::move(excluded);
-        thumbnail_->setPattern(input_);
-        setStatus(trUi("已逆置换；已有公式均已独立回放验证", "Inverted; solutions verified"));
+            throw std::invalid_argument(trText("不完整魔方结果不能使用逆置换。", "Results of incomplete cubes cannot be inverted."));
+        transformInput(inverse_cube(completeCube(input_)), true, -1,
+                       {"已逆置换；已有公式均已独立回放验证", "Inverted; solutions verified"});
     }
     void conjugateInput(int symIndex) {
         if (formula_)
-            throw std::invalid_argument("不完整魔方结果不能使用对称变换。");
-        auto conjugated = completeCube(input_);
-        conjugated.cubies = conjugate_cubie(conjugated.cubies, symIndex);
-        const auto target = pattern_from_cube(conjugated);
-        stopAndJoin();
-        const auto transform = [&](std::optional<ResultData> data) {
-            if (data) {
-                data->moves = conjugate_moves(data->moves, conjugated.frame, symIndex);
-                const auto terminal = cube::apply(conjugated, data->moves);
-                if (!is_solved(terminal) || !verify_sequence(conjugated, data->moves, terminal))
-                    throw std::logic_error("对称变换公式回放验证失败");
-                data->target = target;
-                data->start = target;
-                data->terminal = pattern_from_cube(terminal);
-                data->turns = turn_count(data->moves);
-                data->rotations = rotation_count(data->moves);
-            }
-            return data;
-        };
-        auto ordinary = transform(ordinary_);
-        auto optimal = transform(optimal_);
-        std::vector<std::string> excluded;
-        excluded.reserve(excluded_.size());
-        for (const auto &formula : excluded_)
-            excluded.push_back(format_moves(conjugate_moves(parse_moves(formula), conjugated.frame, symIndex)));
-        input_ = target;
-        ordinary_ = std::move(ordinary);
-        optimal_ = std::move(optimal);
-        excluded_ = std::move(excluded);
-        thumbnail_->setPattern(input_);
-        setStatus(trUi("已对称变换；已有公式均已独立回放验证", "Transformed; solutions verified"));
+            throw std::invalid_argument(trText("不完整魔方结果不能使用对称变换。", "Results of incomplete cubes cannot be transformed."));
+        transformInput(conjugate_cube(completeCube(input_), symIndex), false, symIndex,
+                       {"已对称变换；已有公式均已独立回放验证", "Transformed; solutions verified"});
     }
     const std::optional<ResultData> &ordinaryResultRaw() const noexcept {
         return ordinary_;
     }
     const std::optional<ResultData> &optimalResultRaw() const noexcept {
         return optimal_;
+    }
+    TurnMetric metric() const noexcept {
+        return metric_;
+    }
+    // Set before the row has any result: lengths are not converted.
+    void setMetric(TurnMetric metric) {
+        metric_ = metric;
+    }
+    CubePart part() const noexcept {
+        return part_;
+    }
+    void setPart(CubePart part) {
+        part_ = part;
+        showInput();
+    }
+    // Length as the original writes it, e.g. (20f*), (17s) or (24q).
+    QString lengthText(const ResultData &data) const {
+        const auto suffix = data.formula ? metric_suffix(TurnMetric::Face) : metric_suffix(metric_);
+        return QString("(%1%2%3)").arg(data.turns).arg(qstr(suffix), data.optimalityProven ? "*" : "");
     }
     void restoreResultsRaw(std::optional<ResultData> ordinary, std::optional<ResultData> optimal) {
         ordinary_ = std::move(ordinary);
@@ -492,8 +492,8 @@ class ResultRow final : public QFrame {
         }
         if (ordinary_ || optimal_)
             setStatus(optimal_ && optimal_->optimalityProven
-                          ? trUi("已验证 · 已证明最优 (*)", "Verified · Optimal proven (*)")
-                          : trUi("已验证", "Verified"));
+                          ? UiText("已验证 · 已证明最优 (*)", "Verified · Optimal proven (*)")
+                          : UiText("已验证", "Verified"));
         render();
     }
     bool isFormula() const {
@@ -549,7 +549,7 @@ class ResultRow final : public QFrame {
     }
     void setFormulaResult(ResultData data) {
         ordinary_ = std::move(data);
-        setStatus(trUi("已验证 · %1 步", "Verified · %1 moves").arg(ordinary_->turns));
+        setStatus(UiText("已验证 · %1 步", "Verified · %1 moves").arg(ordinary_->turns));
         render();
     }
     std::optional<ResultData> result(bool bestAvailable = false) const {
@@ -559,14 +559,17 @@ class ResultRow final : public QFrame {
         if (data && !formula_) {
             data->generate = generate_;
             if (generate_) {
+                const bool centers = centersOriented(input_);
                 data->moves = cube::inverse(data->moves);
                 CubeState start;
-                start.frame = input_.frame;
-                data->start = pattern_from_cube(start);
+                start.frame = data->terminal.frame; // the holding the solver ended in
+                data->start = pattern_from_cube(start, centers);
                 const auto end = cube::apply(start, data->moves);
-                if (end.cubies != completeCube(input_).cubies || !verify_sequence(start, data->moves, end))
-                    throw std::logic_error("生成公式回放验证失败");
-                data->terminal = pattern_from_cube(end);
+                const auto wanted = completeCube(input_);
+                if (end.cubies != wanted.cubies || (centers && end.center_ori != wanted.center_ori) ||
+                    end.frame != wanted.frame || !verify_sequence(start, data->moves, end))
+                    throw std::logic_error(trText("生成公式回放验证失败", "Replay of the generator failed"));
+                data->terminal = pattern_from_cube(end, centers);
             }
         }
         return data;
@@ -580,21 +583,21 @@ class ResultRow final : public QFrame {
             data.moves = cube::inverse(data.moves);
         data.generate = false;
         data.start = input_;
-        data.terminal = pattern_from_cube(cube::apply(completeCube(input_), data.moves));
+        data.terminal = pattern_from_cube(cube::apply(completeCube(input_), data.moves), centersOriented(input_));
         if (data.optimalityProven) {
             optimal_ = data;
             optimalBox_->setChecked(true);
         } else
             ordinary_ = data;
-        setStatus(data.optimalityProven ? trUi("已验证 · 已证明最优 (*)", "Verified · Optimal proven (*)")
-                                        : trUi("已验证 · 从文件载入", "Verified · Loaded from file"));
+        setStatus(data.optimalityProven ? UiText("已验证 · 已证明最优 (*)", "Verified · Optimal proven (*)")
+                                        : UiText("已验证 · 从文件载入", "Verified · Loaded from file"));
         render();
     }
     void stop() {
         if (busy_) {
             worker_.request_stop();
             run_->setToolTip(trUi("正在停止…", "Stopping…"));
-            setStatus(trUi("正在停止…", "Stopping…"));
+            setStatus({"正在停止…", "Stopping…"});
         }
     }
     void start(TwoPhaseOptions options, OptimalOptions optimum) {
@@ -605,34 +608,52 @@ class ResultRow final : public QFrame {
         const auto input = completeCube(input_);
         const bool optimal = wantsOptimal();
         const bool hadOrdinary = ordinary_.has_value();
+        const std::optional<int> shownTurns = optimal_ ? std::optional(optimal_->turns) : std::nullopt;
         const auto generation = ++generation_;
         const auto tables = fsPath(tableDirectory());
         if (optimal) {
             optimum.excluded_solutions = excluded_;
-            if (ordinary_)
+            // One that came from a file has not been excluded by a search yet.
+            if (optimal_ && optimal_->optimalityProven)
+                if (const auto shown = format_moves(optimal_->moves); std::ranges::find(excluded_, shown) == excluded_.end())
+                    optimum.excluded_solutions.push_back(shown);
+            // Usable as an upper bound only in the notation this solver writes.
+            if (ordinary_ && ordinary_->terminal.frame == input_.frame &&
+                (needsMetricSolver() || std::ranges::all_of(ordinary_->moves, [](Move m) {
+                     return face_names.find(m.symbol) != std::string_view::npos;
+                 })))
                 optimum.initial_solution = ordinary_->moves;
         } else if (ordinary_)
             options.max_moves = std::min(options.max_moves, std::max(0, ordinary_->turns - 1));
         setBusy(true);
-        setStatus("正在准备搜索…");
-        worker_ = std::jthread([this, input, options, optimum, optimal, hadOrdinary, tables,
-                                generation](std::stop_token stop) {
+        setStatus({"正在准备搜索…", "Preparing search…"});
+        const bool special = needsMetricSolver(), centers = centersOriented(input_);
+        worker_ = std::jthread([this, input, options, optimum, optimal, hadOrdinary, shownTurns, tables, special, centers,
+                                metric = metric_, generation](std::stop_token stop) {
             try {
-                auto preparation = [this, generation](std::string_view) {
-                    post(generation, [this] { setStatus("正在载入原版剪枝表…"); });
+                auto preparation = [this, generation, special](std::string_view) {
+                    post(generation, [this, special] {
+                        setStatus(special ? UiText("正在生成此计步方式的剪枝表…", "Building the tables of this turn metric…")
+                                          : UiText("正在载入原版剪枝表…", "Loading the original pruning tables…"));
+                    });
                 };
                 if (optimal) {
-                    OptimalSolver solver(tables, preparation, stop);
-                    auto report =
-                        solver.solve(input, optimum, stop, [this, generation](const OptimalProgress &p) {
-                            post(generation, [this, p] {
-                                setStatus(QString("最优搜索：深度 %1 · %2 节点 · %3 秒")
-                                              .arg(p.depth)
-                                              .arg(p.nodes)
-                                              .arg(p.elapsed.count() / 1000.0, 0, 'f', 1));
-                            });
+                    const auto showProgress = [this, generation](const OptimalProgress &p) {
+                        post(generation, [this, p] {
+                            setStatus(UiText("最优搜索：深度 %1 · %2 节点 · %3 秒", "Optimal search: depth %1 · %2 nodes · %3 s")
+                                          .arg(p.depth)
+                                          .arg(p.nodes)
+                                          .arg(p.elapsed.count() / 1000.0, 0, 'f', 1));
                         });
-                    if (report.solved) {
+                    };
+                    const auto report =
+                        special ? MetricSolver(metric, preparation, stop)
+                                      .solve_optimal(input, centers, optimum, stop, showProgress)
+                                : OptimalSolver(tables, preparation, stop).solve(input, optimum, stop, showProgress);
+                    // An interrupted search only hands back the ordinary solution.
+                    const bool kept = shownTurns && report.stop_reason != OptimalStop::found &&
+                                      (!report.solved || *shownTurns <= report.solution.turn_count);
+                    if (report.solved && !kept) {
                         auto data = ordinaryData(input, report.solution.moves, report.optimality_proven);
                         data.turns = report.solution.turn_count;
                         post(generation, [this, data, reason = report.stop_reason] {
@@ -642,36 +663,39 @@ class ResultRow final : public QFrame {
                             render();
                         });
                     }
-                    QString status = report.optimality_proven ? "已证明最优 (*)"
-                                     : report.solved          ? "已有有效公式，尚未证明最优"
-                                                              : "当前范围内未找到新公式";
+                    auto status = report.optimality_proven ? UiText("已证明最优 (*)", "Optimality proved (*)")
+                                  : kept ? UiText("没有新的公式，已有公式保留", "No new maneuver, the previous one is kept")
+                                  : report.solved ? UiText("已有有效公式，尚未证明最优", "Maneuver found, not proved optimal")
+                                                  : UiText("当前范围内未找到新公式", "No new maneuver within the limits");
                     if (report.stop_reason == OptimalStop::cancelled)
-                        status += " · 已停止";
+                        status += UiText(" · 已停止", " · stopped");
                     if (report.stop_reason == OptimalStop::time_limit ||
                         report.stop_reason == OptimalStop::node_limit)
-                        status += " · 达到搜索限制";
+                        status += UiText(" · 达到搜索限制", " · search limit reached");
                     finish(generation, status);
                 } else {
-                    TwoPhaseSolver solver(tables, preparation, stop);
-                    auto report = solver.solve(input, options, stop,
-                                               [this, input, generation](const TwoPhaseSolution &solution) {
-                                                   auto data = ordinaryData(input, solution.moves);
-                                                   data.turns = solution.turn_count;
-                                                   post(generation, [this, data] {
-                                                       ordinary_ = data;
-                                                       render();
-                                                   });
-                                               });
-                    QString status = report.solved ? "已独立回放验证"
-                                     : hadOrdinary ? "当前搜索限制内未找到更短公式"
-                                                   : "当前搜索限制内未找到公式";
+                    const auto showSolution = [this, input, generation](const TwoPhaseSolution &solution) {
+                        auto data = ordinaryData(input, solution.moves);
+                        data.turns = solution.turn_count;
+                        post(generation, [this, data] {
+                            ordinary_ = data;
+                            render();
+                        });
+                    };
+                    const auto report =
+                        special ? MetricSolver(metric, preparation, stop).solve(input, centers, options, stop, showSolution)
+                                : TwoPhaseSolver(tables, preparation, stop).solve(input, options, stop, showSolution);
+                    auto status = report.solved ? UiText("已独立回放验证", "Independently verified")
+                                  : hadOrdinary ? UiText("当前搜索限制内未找到更短公式", "No shorter maneuver within the limits")
+                                                : UiText("当前搜索限制内未找到公式", "No maneuver within the limits");
                     if (report.stop_reason == TwoPhaseStop::cancelled)
-                        status = "搜索已停止，已有公式保留";
+                        status = {"搜索已停止，已有公式保留", "Search stopped, maneuvers kept"};
                     finish(generation, status);
                 }
             } catch (const std::exception &e) {
                 finish(generation,
-                       stop.stop_requested() ? "搜索已停止" : "搜索失败：" + friendlyError(e.what()));
+                       stop.stop_requested() ? UiText("搜索已停止", "Search stopped")
+                                             : UiText("搜索失败：", "Search failed: ") + errorText(e.what()));
             }
         });
     }

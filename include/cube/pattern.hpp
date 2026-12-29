@@ -68,7 +68,7 @@ struct PatternState {
 [[nodiscard]] std::string format_pattern_facelets(const PatternState&);
 
 enum class PatternDirection { Solve, Generate };
-enum class PatternStop { Exhausted, ResultLimit, TimeLimit, NodeLimit, Cancelled, InvalidInput };
+enum class PatternStop { Exhausted, ResultLimit, TimeLimit, NodeLimit, Cancelled, InvalidInput, ResourceLimit };
 enum class PatternHeuristic { None, Standard, Strong };
 enum class PatternPreRotation { None, YOnly, All24 };
 
@@ -112,6 +112,8 @@ struct PatternRequest {
     // center (logical_face(pattern.frame, Face::D)) back on physical Face::D
     // upon completion (e.g. an initial x/z pre-rotation combined with wide/slice
     // turns r/l/f/b/M/S that bring the Cross center onto physical D at the end).
+    // Formulas end with a turn: rotating the cube upright afterwards does not
+    // count, and optimality is meant among formulas of this form.
     bool require_d_on_d = false;
     // Optional fine-grained usage limits (-1 means unlimited; 0 forbids).
     int max_rotations = -1;

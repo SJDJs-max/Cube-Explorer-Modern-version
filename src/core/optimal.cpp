@@ -8,6 +8,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <exception>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
@@ -209,7 +210,10 @@ struct CornerTable {
             frontier.swap(next_frontier);
         }
 
-        // Parallel backward scan for depths 9, 10, 11 (zero contention: each thread owns disjoint classes!).
+        // A neighboring class can be written by another worker. During a
+        // layer only 255 -> target+1 is possible, so neither value matches
+        // target. Relaxed access is sufficient; join publishes the next layer.
+        const auto cell = [&](std::size_t i) { return std::atomic_ref<std::uint8_t>(dist[i]); };
         const std::size_t threads = std::min<std::size_t>(recommended_worker_count(false), 12);
         for (int depth = 8; depth <= 10; ++depth) {
             const auto target = static_cast<std::uint8_t>(depth);
@@ -228,12 +232,12 @@ struct CornerTable {
                             const std::uint32_t base = static_cast<std::uint32_t>(c * kTwistCount);
                             const auto& cm_row = class_move[c];
                             for (int t = 0; t < kTwistCount; ++t) {
-                                if (dist[base + t] != 255) continue;
+                                if (cell(base + t).load(std::memory_order_relaxed) != 255) continue;
                                 for (int m = 0; m < 18; ++m) {
                                     const auto cm = cm_row[m];
                                     const int nt = twist_conj[twist_move[t][m]][cm & 15];
-                                    if (dist[static_cast<std::uint32_t>((cm >> 4) * kTwistCount + nt)] == target) {
-                                        dist[base + t] = nd;
+                                    if (cell((cm >> 4) * kTwistCount + nt).load(std::memory_order_relaxed) == target) {
+                                        cell(base + t).store(nd, std::memory_order_relaxed);
                                         break;
                                     }
                                 }
@@ -560,7 +564,7 @@ public:
         std::atomic<int> stop_code{0}; // 1=found, 2=cancelled, 3=time_limit, 4=error
         std::atomic<int> min_goal{minimum_goal_depth_};
         std::mutex shared_mutex;
-        std::string worker_error;
+        std::exception_ptr worker_error;
 
         auto update_min_goal = [&](int d) {
             int cur = min_goal.load(std::memory_order_relaxed);
@@ -568,15 +572,15 @@ public:
         };
         auto maybe_progress = [&]() {
             if (!progress_) return;
-            const auto now = Clock::now();
-            if (now - last_report_ < std::chrono::milliseconds(80)) return;
+            // Workers sample once per 4096 nodes. Protect both the timestamp
+            // read and update with the same lock as the progress callback.
             std::unique_lock lock(shared_mutex, std::try_to_lock);
             if (!lock.owns_lock()) return;
-            const auto now2 = Clock::now();
-            if (now2 - last_report_ >= std::chrono::milliseconds(80)) {
-                last_report_ = now2;
+            const auto now = Clock::now();
+            if (now - last_report_ >= std::chrono::milliseconds(80)) {
+                last_report_ = now;
                 progress_({current_depth_, result.completed_depth, global_nodes.load(std::memory_order_relaxed),
-                           std::chrono::duration_cast<std::chrono::milliseconds>(now2 - began_)});
+                           std::chrono::duration_cast<std::chrono::milliseconds>(now - began_)});
             }
         };
 
@@ -724,10 +728,10 @@ public:
                             if (dfs(dfs, t.cursors, t.cp, t.stab, depth - t.len, t.prev_face, t.len)) break;
                         }
                     } catch (const WorkerHalt&) {
-                    } catch (const std::exception& e) {
-                        std::lock_guard lock(shared_mutex);
-                        if (worker_error.empty()) worker_error = e.what();
-                        stop_code.store(4, std::memory_order_relaxed);
+                    } catch (...) {
+                        // Only the first failing worker writes, read after join.
+                        if (stop_code.exchange(4, std::memory_order_relaxed) != 4)
+                            worker_error = std::current_exception();
                     }
                     flush_nodes();
                 });
@@ -742,7 +746,7 @@ public:
         }
         if (stopped == 2) throw Halt{OptimalStop::cancelled};
         if (stopped == 3) throw Halt{OptimalStop::time_limit};
-        if (stopped == 4) throw std::logic_error(worker_error);
+        if (stopped == 4) std::rethrow_exception(worker_error);
         return false;
     }
 

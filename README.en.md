@@ -72,6 +72,7 @@ A modernized **C++20 + Qt 6** Windows desktop Rubik's Cube solver and algorithm-
 - **Customizable Keyboard Shortcuts**: *Options → Keyboard Shortcuts* supports rebinding with conflict detection (`Ctrl+Enter` to apply formula anywhere, `Ctrl+Shift+Enter` for inverse, `F2` cycle view, `F5`/`F6` solve/generate, etc.).
 - **One-Click Speedcubing Presets**: **ZBLS** (grey U layer + Ctrl orientation markers on the 4 U edges), **OLL**, **F2L**, and **OLLCP / COLL**.
 - **Cross Quick Solver**: defaults to White bottom (any of the 6 colors selectable) with **3-color swatch F2L color pairs** (e.g. `W-BR Pair`), freely toggling 0–4 pairs for Cross / XC / XXC / XXXC / Full F2L and automatically wiring **Pre-Rotation** with D-face finish lock.
+- **Original features completed**: symmetry editor (33 types plus antisymmetry), slice-turn and quarter-turn metrics, solving with center orientations, and the web server that solves cubes from a browser address.
 
 ### 5. CPU / Memory Protection & MCP AI Integration
 - **3-Tier Performance Profile** (`Options → Performance`): **Quiet (~50% cores)**, **Balanced (Default, reserves 1–2 cores + below-normal thread priority)**, and **Full Speed**, plus physical-RAM-adaptive pruning-table cache limits.
@@ -133,7 +134,7 @@ Cube-Explorer-Modern-version/
 # 1. Bootstrap portable toolchain (CMake / Ninja / MinGW / Qt 6 / Python)
 .\scripts\bootstrap.ps1
 
-# 2. Build Release and run all 15 CTest suites + engine + UI smoke + MCP tests
+# 2. Build Release and run all CTest suites + engine + UI smoke + MCP tests
 .\scripts\build.ps1 -Test
 
 # 3. Package portable release (dist/CubeExplorerModern and dist/CubeExplorerModern-win64.zip)

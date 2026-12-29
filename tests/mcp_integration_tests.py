@@ -9,6 +9,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 from pathlib import Path
 import sys
 import time
@@ -16,6 +17,7 @@ import time
 from mcp import Client, StdioServerParameters
 
 ROOT = Path(__file__).resolve().parent.parent
+VERSION = re.search(r"project\(\w+ VERSION ([\d.]+)", (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")).group(1)
 SOLVED = "UUUUUUUUURRRRRRRRRFFFFFFFFFDDDDDDDDDLLLLLLLLLBBBBBBBBB"
 
 
@@ -61,7 +63,7 @@ async def run(server_exe: Path | None, engine: Path, use_default_engine: bool = 
             return data if error else data["result"]
 
         capabilities = await call("get_capabilities")
-        check(capabilities["version"] == "0.3.1", "native release version published")
+        check(capabilities["version"] == VERSION and client.server_info.version == VERSION, "native release version published")
         check(capabilities["formula_rotation_cost"] == 0, "native rotation cost")
         check("optimal" in capabilities["modes"], "native true optimal mode published")
         check(capabilities["formula_defaults"] == {"min_turns": 0, "max_turns": -1, "max_results": 0, "time_limit_ms": 0, "node_limit": 0},

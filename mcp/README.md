@@ -33,14 +33,18 @@
 | `validate_templates` | `request: TemplateSearchSpec` | 检查原图案编辑器的模板约束和预算，不枚举 |
 | `submit_templates` | `items: TemplateSearchSpec[]`, `parallelism: 1..16` | 批量枚举合法匹配魔方，可同时计算真实生成公式 |
 | `get_job` | `job_id` | 立即取得任务和每项状态 |
-| `get_results` | `job_id`, `cursor=0`, `limit=100` | 取得已产生的结果；每页 1..1000 条 |
-| `cancel_job` | `job_id`, 可选 `item_id` | 取消整批或一项，保留已完成结果 |
+| `get_results` | `job_id`, `cursor=0`, `limit=100` | 取得已产生的结果；每页 1..1000 条，内容约满 4 MiB 时提前分页，以 `next_cursor` / `has_more` 为准 |
+| `cancel_job` | `job_id`, 可选 `item_id` | 取消整批或一项，保留已完成结果；`item_id` 不能是空字符串 |
 
 每个工具同时返回 `structuredContent` 和内容一致的 JSON 文本，发布输入和输出 JSON Schema。成功封装为 `{"id":"mcp-...","ok":true,"result":{...}}`；引擎错误为 `{"id":"...","ok":false,"error":{"code":"...","message":"..."}}`，同时设置 MCP `isError=true`。通信/进程错误使用 `engine_unavailable`。Schema 错误由 SDK 作为 MCP 工具错误返回。
 
 批量结果 `result.results[]` 每行含 `sequence`、`item_id`、`solution`。求解任务的 `solution` 包含原始 `formula`、`moves`、每个动作的 `actions`、算法给出的 `turns`、`rotations`、`verified`、`terminal` 和 `terminal_facelets`；模板任务返回 `kind="cube_state"` 的魔方状态，结构见下文。使用 `next_cursor` 翻页；运行中空页不等于结束。`get_job` 的 `done` 和各项 `state/stop_reason/summary` 区分完成、搜索上限、取消及无效输入。搜索被限制后仍可能有有效结果，不代表无解或已经完整枚举。
 
-任务属于当前引擎进程。MCP 连接关闭时取消工作并关闭引擎；重连不会恢复内存任务。引擎将请求、状态及结果保存到 `--workspace/jobs` 中供审阅，适配器不把进程退出伪装为新任务。每条结果先成功写入并刷新 JSONL，随后才发布可分页的序号；分页直接读取该文件。内存仅保留每条结果的 8 字节文件偏移，不再重复保存全部公式 JSON。无限枚举仍会持续增加结果文件和偏移索引，客户端可随时取消，已写入结果保留。引擎意外退出后明确报错，不能继续用旧 `job_id` 查询。通信超时不能确定提交是否成功，客户端应检查状态，避免盲目重复提交。引擎启动时会删除 `jobs` 中超过 7 天未修改的旧任务文件（旧任务只属于已结束的引擎进程，无法再查询）；直接运行引擎时可用 `--job-retention-days N` 调整，`0` 表示全部保留，当前值与本次清理数量见 `get_capabilities` 的 `job_retention_days` / `pruned_job_files`。
+任务属于当前引擎进程。MCP 连接关闭时取消工作并关闭引擎；重连不会恢复内存任务。引擎将请求、状态及结果保存到 `--workspace/jobs` 中供审阅，适配器不把进程退出伪装为新任务。每条结果先成功写入并刷新 JSONL，随后才发布可分页的序号；分页直接读取该文件。内存仅保留每条结果的 8 字节文件偏移，不再重复保存全部公式 JSON。无限枚举仍会持续增加结果文件和偏移索引，客户端可随时取消，已写入结果保留。引擎意外退出后明确报错，不能继续用旧 `job_id` 查询。通信超时不能确定提交是否成功，客户端应检查状态，避免盲目重复提交。引擎启动时会删除 `jobs` 中超过 7 天未修改的旧任务文件（旧任务只属于已结束的引擎进程，无法再查询）；直接运行引擎时可用 `--job-retention-days N` 调整，只处理以任务 ID 命名的文件，同一任务的两个文件一起保留或删除，`0` 表示全部保留，当前值与本次清理数量见 `get_capabilities` 的 `job_retention_days` / `pruned_job_files`。
+
+任务完成后引擎关闭结果写入句柄，同一会话仍可分页读取。状态快照使用原子替换。大批量任务的中间快照合并写入，可能略晚于 `get_job`，任务结束和取消时立即保存。若更新失败，`get_job.persistence_error` 会提供错误信息，原快照保留，引擎会自动重试。每条结果是否已发布以分页接口为准。
+
+公式搜索对实际展开的极深路径设有工作空间保护。返回 `stop_reason="resource_limit"` 且 `summary.search_complete=false` 时搜索未穷尽，不能据此判定无解。该保护不限制可填写的深度范围。
 
 ## SearchSpec 全部参数
 
@@ -48,15 +52,15 @@
 
 | 字段 | 类型 / 当前引擎默认值 | 说明 |
 | --- | --- | --- |
-| `id` | 可选字符串 | 批次内唯一项目标识；不提供则引擎使用序号 |
+| `id` | 可选字符串 | 批次内唯一项目标识；不提供则引擎使用序号，与自定标识重名时加 `item-` 前缀 |
 | `mode` | 必填 `two_phase` / `optimal` / `formula` | 常规二阶段 / 真实最优 HTM / 公式枚举；界面仍是两种方法，optimal 对应方法一的“最优”选项 |
 | `direction` | `solve` / `generate`，默认 `solve` | 求解到目标 / 从复原状态生成目标 |
 | `scramble` | 字符串 | 从复原魔方施加的公式；空串表示复原 |
 | `facelets` | 54 字符 | URFDLB 六面顺序；`?` 未知、小写仅块身份、`@` 仅朝向约束用于公式模式 |
 | `pattern` | 见下文 | 直接输入 cubie 数组；与 `scramble/facelets` 三选一 |
-| `center_ori` | 长度 6，元素 -1..3 | 可选中心方向约束，顺序 URFDLB；只用于公式模式 |
+| `center_ori` | 长度 6，元素 -1..3 | 可选中心方向约束，顺序 URFDLB；只用于公式模式；与 `pattern.center_ori` 同时给出时以此处为准 |
 | `move_symbols` | 字符串，公式默认 `URFDLB` | 每字母启用 1/2/3 次转动；允许 `URFDLBurfdlbMESxyz` |
-| `allowed_moves` | 动作字符串数组 | 精确启用如 `R`、`R2`、`r'`、`x`；与 `move_symbols` 二选一 |
+| `allowed_moves` | 动作字符串数组 | 精确启用如 `R`、`R2`、`r'`、`x`；与 `move_symbols` 二选一；停用 `F2` 后，`F F`、`F B S F`、`F z F` 等同层合成 `F2` 的公式也不输出 |
 | `min_turns` | 公式默认 0 | 枚举最小计费转动数；到达目标立即停止，不为凑步数绕行 |
 | `max_turns` | 二阶段 / 最优 30，公式 -1 | 二阶段 / 最优 0..60；公式 -1 表示不设深度上限，0 只搜零步，有限值 0..2147483647 |
 | `target_turns` | 仅二阶段，默认 20 | 达到该长度即停止；不是最优证明 |
@@ -86,6 +90,8 @@
 例如 generate 请求的 `initial_solution` 应从复原态生成输入目标；`excluded_solutions` 可以直接使用之前同方向返回的 `formula`。引擎会完成所需方向变换，不需要客户端手动取逆。核心说明见 `docs/optimal-migration.md`。
 
 `pattern` 必须含 `cp[8],co[8],ep[12],eo[12]`；-1 表示该位置的身份或朝向未知。角块顺序 `URF,UFL,ULB,UBR,DFR,DLF,DBL,DRB`，棱块顺序 `UR,UF,UL,UB,DR,DF,DL,DB,FR,FL,BL,BR`。身份分别为 0..7 / 0..11；朝向分别为 0..2 / 0..1。可附加 `frame:0..23` 和 `center_ori[6]`。建议通过 `validate_cube/apply_moves` 返回的 `pattern` 继续运算，不猜测 frame 编号。
+
+结果的 `terminal` 是执行公式后的状态。常规求解的输入不含中心方向，因此其 `terminal.center_ori` 为 -1。`direction=generate` 的公式从目标握法（目标的 `frame`）下的复原魔方开始执行；目标由 `x R U` 这类含整体转动的打乱给出时，应先做该整体转动再执行公式。
 
 ## 调用示例
 

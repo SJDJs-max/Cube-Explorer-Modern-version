@@ -13,6 +13,10 @@ from pathlib import Path
 from typing import Any
 
 
+# Matches the native JSON-line limit, excluding the line terminator.
+MAX_REQUEST_BYTES = 8 * 1024 * 1024
+
+
 class EngineUnavailable(RuntimeError):
     """The native process cannot answer; existing jobs must not be recreated."""
 
@@ -94,15 +98,23 @@ class EngineBridge:
         self._sequence += 1
         request_id = f"mcp-{self._sequence}"
         request = {"id": request_id, "op": op, **payload}
+        line = (json.dumps(request, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        # The engine rejects an oversized line before reading its correlation ID.
+        # Keep that error local so other requests and jobs retain their session.
+        if len(line) - 1 > MAX_REQUEST_BYTES:
+            return {"id": request_id, "ok": False,
+                    "error": {"code": "invalid_request", "message": "Request exceeds 8 MiB."}}
         future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         self._pending[request_id] = future
         try:
-            async with self._write_lock:
-                if self._failure:
-                    raise EngineUnavailable(self._failure)
-                self._process.stdin.write((json.dumps(request, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
-                await self._process.stdin.drain()
-            return await asyncio.wait_for(future, self.request_timeout)
+            # The deadline also covers a full input pipe of an unresponsive engine.
+            async with asyncio.timeout(self.request_timeout):
+                async with self._write_lock:
+                    if self._failure:
+                        raise EngineUnavailable(self._failure)
+                    self._process.stdin.write(line)
+                    await self._process.stdin.drain()
+                return await future
         except TimeoutError as exc:
             raise EngineUnavailable(
                 f"Native engine did not answer {op!r} within {self.request_timeout:g}s; "

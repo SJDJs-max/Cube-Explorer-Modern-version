@@ -108,6 +108,13 @@
 <p>Pruning cache budgets automatically adapt to available system RAM, and every single output maneuver is independently verified by a 54-sticker geometric facelet simulator before display.</p>
 </section>
 
+<section id="original"><h2>Symmetry editor, turn metrics and web server</h2>
+<p><strong>Run → Symmetry Editor</strong> is the original symmetry page: pick one of the 33 symmetry types or single symmetries; right-click a picture to use it as an antisymmetry or to apply it to the selected cubes. Colors per face, Continuous, Exactly this symmetry and the other options work as in the original. A result row's context menu can transfer its symmetry to the editor.</p>
+<p><strong>Options → Allow Slice Moves</strong> counts M / E / S as one move, <strong>Options → Count Quarter Turns (QTM)</strong> counts half turns twice; both can be combined. Two-phase and optimal search use the chosen metric, shown as <code>f</code>, <code>s</code>, <code>q</code> or <code>sq</code>. Empty the main window before switching. The first search in a metric builds its tables for a few seconds. Maneuvers with slices may end with whole-cube rotations that restore the holding.</p>
+<p>With center orientations enabled and a complete cube, method one restores all six centers as well. To ignore some centers set them to unconstrained; the formula window solves those cubes.</p>
+<p>With <strong>Options → Web Server</strong> enabled, enter <code>http://localhost:8081/?</code> followed by 54 facelets in URFDLB order in a browser to solve a cube; <code>?getLast</code> returns the last maneuver and <code>?clear</code> empties the main window without asking. Only this computer is accepted by default. The Web Cam commands are not available.</p>
+</section>
+
 <section id="mcp"><h2>AI / MCP Batch Integration</h2>
 <p><code>mcp/CubeExplorerMcp.exe</code> exposes a local stdio MCP server backed by <code>CubeExplorerEngine.exe</code> with no external API key required. Pre-populated paths are included in <code>mcp-config.json</code>, providing <code>get_capabilities</code>, <code>validate_cube</code>, <code>apply_moves</code>, <code>submit_solve</code>, <code>validate_templates</code>, <code>submit_templates</code>, <code>get_job</code>, <code>get_results</code>, and <code>cancel_job</code>. See <a href="../docs/MCP.md">MCP Documentation</a> for the full schema.</p>
 </section>

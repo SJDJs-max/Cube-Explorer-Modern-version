@@ -5,7 +5,8 @@
 // Original Maneuver Window workflow: collect locally, explicitly add to main.
 class FormulaWindow final : public QDialog {
     PatternState input_;
-    bool generate_ = false;
+    bool generate_ = false, keepBottom_ = false;
+    UiText startNote_; // shown above every search, e.g. how the cube was turned beforehand
     std::function<void(ResultData)> sink_;
     std::jthread worker_;
     std::atomic<bool> stopping_{false};
@@ -38,11 +39,12 @@ class FormulaWindow final : public QDialog {
     QLabel *powersLabel_ = nullptr;
     QLabel *minLabel_ = nullptr, *maxLabel_ = nullptr, *resLabel_ = nullptr, *timeLabel_ = nullptr,
            *nodesLabel_ = nullptr, *heurLabel_ = nullptr, *maxRotLabel_ = nullptr;
-    QString statusText_, statisticsText_;
+    UiText statusText_, statisticsText_;
     // Latest search progress, for the compact status line (full text in its tooltip).
     int progressDepth_ = -1;
     double progressSeconds_ = 0.0;
-    QString preambleText_, epilogueText_;
+    UiText preambleText_, epilogueText_;
+    std::vector<UiText> log_; // messages between the results, for a change of language
     QLabel *copyToast_ = nullptr;
     QLabel *statusLabel_ = nullptr;
     std::array<QColor, 7> faceColors_{};
@@ -67,7 +69,8 @@ class FormulaWindow final : public QDialog {
     void updateButtonIcons();
     void showCopyToast(const QString &text);
     void configureState(bool);
-    void setStatus(QString);
+    void setStatus(UiText);
+    void translateOutput();
     void updateStatusLine();
     void updateModuloFaceHint();
     void copyAllFormulas();
@@ -77,8 +80,8 @@ class FormulaWindow final : public QDialog {
     double bestMcc_ = std::numeric_limits<double>::infinity();
     void score(ResultData &);
     void appendResults(std::vector<ResultData>);
-    void appendMessage(const QString&);
-    void finish(std::uint64_t, QString, std::optional<PatternReport> = std::nullopt);
+    void appendMessage(const UiText&);
+    void finish(std::uint64_t, UiText, std::optional<PatternReport> = std::nullopt);
     bool postAndWait(std::uint64_t, std::stop_token, std::function<void()>);
     template <class Action> void post(std::uint64_t generation, Action action) {
         QMetaObject::invokeMethod(
@@ -109,6 +112,9 @@ class FormulaWindow final : public QDialog {
     [[nodiscard]] int resultCount() const {
         return static_cast<int>(results_.size());
     }
+    [[nodiscard]] bool shows(const PatternState &input, bool generate) const {
+        return input_ == input && generate_ == generate;
+    }
     void startSearch();
     void stopSearch();
     void setUiScale(double);
@@ -119,6 +125,9 @@ class FormulaWindow final : public QDialog {
     void setModuloU(bool enabled);
     void setPreRotationMode(PatternPreRotation mode);
     void setPreRotateY(bool enabled);
+    // For Cross: the bottom color ends on D whatever pre-rotation is chosen.
+    void setKeepBottom(bool keep) { keepBottom_ = keep; }
+    void setStartNote(UiText note);
     void setMovePowerEnabled(int symbolIndex, int powerIndex, bool enabled);
     void setMaxSymbolUses(int symbolIndex, int limit);
     void setMaxRotations(int limit);

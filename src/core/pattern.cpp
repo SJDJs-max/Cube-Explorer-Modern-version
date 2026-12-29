@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <condition_variable>
 #include <deque>
+#include <exception>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -991,6 +993,7 @@ std::vector<std::shared_ptr<const Bound>> make_bounds(const PatternRequest& r,
     }
     if (!misses.empty()) {
         std::atomic<int> abort_code{0};
+        std::exception_ptr build_error;
         auto should_stop = [&]() -> bool {
             if (abort_code.load(std::memory_order_relaxed) != 0) return true;
             if (control.request.cancelled && control.request.cancelled()) {
@@ -1014,17 +1017,24 @@ std::vector<std::shared_ptr<const Bound>> make_bounds(const PatternRequest& r,
             pool.reserve(workers);
             for (std::size_t w = 0; w < workers; ++w) {
                 pool.emplace_back([&]() {
-                    apply_worker_thread_priority();
-                    for (;;) {
-                        if (abort_code.load(std::memory_order_relaxed) != 0) return;
-                        const auto pos = next_miss.fetch_add(1, std::memory_order_relaxed);
-                        if (pos >= misses.size()) return;
-                        const auto idx = misses[pos];
-                        jobs[idx].ready = jobs[idx].build(should_stop);
+                    try {
+                        apply_worker_thread_priority();
+                        for (;;) {
+                            if (abort_code.load(std::memory_order_relaxed) != 0) return;
+                            const auto pos = next_miss.fetch_add(1, std::memory_order_relaxed);
+                            if (pos >= misses.size()) return;
+                            const auto idx = misses[pos];
+                            jobs[idx].ready = jobs[idx].build(should_stop);
+                        }
+                    } catch (...) {
+                        // Only the first failing worker writes, read after join.
+                        if (abort_code.exchange(3, std::memory_order_relaxed) != 3)
+                            build_error = std::current_exception();
                     }
                 });
             }
         }
+        if (build_error) std::rethrow_exception(build_error);
         const int aborted = abort_code.load(std::memory_order_relaxed);
         if (aborted == 1) throw Abort{PatternStop::Cancelled};
         if (aborted == 2) throw Abort{PatternStop::TimeLimit};
@@ -1060,29 +1070,48 @@ std::vector<std::shared_ptr<const Bound>> make_bounds(const PatternRequest& r,
 
 struct RotationPath { std::uint8_t frame; std::vector<Move> moves; };
 
-std::array<std::vector<RotationPath>, 24> rotation_closures(std::span<const Move> allowed) {
+// Whether word a leaves at least as much of every rotation budget as word b.
+// `limited_axes` lists the axes with their own usage cap.
+bool rotation_dominates(const RotationPath& a, const RotationPath& b, std::string_view limited_axes) {
+    if (a.moves.size() > b.moves.size()) return false;
+    return std::ranges::all_of(limited_axes, [&](char axis) {
+        return std::ranges::count(a.moves, axis, &Move::symbol) <= std::ranges::count(b.moves, axis, &Move::symbol);
+    });
+}
+
+// Shortest word per reachable holding frame. With per-axis caps the shortest
+// word may be unaffordable while another one is not (y = y' y' y' = z2 y' z2),
+// so every word that no other word dominates is kept as well.
+std::array<std::vector<RotationPath>, 24> rotation_closures(std::span<const Move> allowed,
+                                                          std::string_view limited_axes = {}) {
     std::array<std::vector<RotationPath>, 24> closures;
     for (int start = 0; start < 24; ++start) {
-        std::array<bool, 24> seen{}; seen[start] = true;
         auto& closure = closures[start]; closure.push_back({static_cast<std::uint8_t>(start), {}});
         for (std::size_t head = 0; head < closure.size(); ++head) {
             const auto here = closure[head];
             for (auto m : allowed) if (m.is_rotation()) {
-                const auto next = rotated_frame(here.frame, m);
-                if (seen[next]) continue;
-                seen[next] = true;
-                auto path = here.moves; path.push_back(m);
-                closure.push_back({next, std::move(path)});
+                RotationPath next{rotated_frame(here.frame, m), here.moves};
+                next.moves.push_back(m);
+                if (std::ranges::any_of(closure, [&](const RotationPath& known) {
+                        return known.frame == next.frame && rotation_dominates(known, next, limited_axes);
+                    })) continue;
+                closure.push_back(std::move(next));
             }
         }
     }
     return closures;
 }
 
-std::vector<std::uint8_t> reachable_frames_from(std::span<const Move> allowed, std::uint8_t initial_frame) {
+std::vector<std::uint8_t> reachable_frames_from(std::span<const Move> allowed,
+                                               std::span<const RotationPath> roots) {
     std::array<bool, 24> seen{};
-    std::vector<std::uint8_t> frames{initial_frame};
-    seen[initial_frame] = true;
+    std::vector<std::uint8_t> frames;
+    frames.reserve(24);
+    for (const auto& root : roots) {
+        if (seen[root.frame]) continue;
+        seen[root.frame] = true;
+        frames.push_back(root.frame);
+    }
     for (std::size_t head = 0; head < frames.size(); ++head)
         for (auto m : allowed) {
             const auto next = move_transform(frames[head], m).next_frame;
@@ -1092,6 +1121,7 @@ std::vector<std::uint8_t> reachable_frames_from(std::span<const Move> allowed, s
 }
 
 bool can_quotient_free_rotations(std::span<const Move> allowed, std::uint8_t initial_frame,
+        std::span<const std::uint8_t> frames,
         const std::array<std::vector<RotationPath>, 24>& closures) {
     // Proves equivalence only of FUTURE EXISTENCE, not of formula words.
     // Checks over the actual reachable frame set from initial_frame (covering
@@ -1103,7 +1133,6 @@ bool can_quotient_free_rotations(std::span<const Move> allowed, std::uint8_t ini
     static std::mutex mutex;
     static std::unordered_map<std::uint64_t, bool> proved;
     { std::lock_guard lock(mutex); if (auto it = proved.find(cache_key); it != proved.end()) return it->second; }
-    const auto frames = reachable_frames_from(allowed, initial_frame);
     std::unordered_set<std::string> effects;
     for (auto frame : frames) for (auto m : allowed) if (!m.is_rotation())
         effects.insert(transform_key(move_transform(frame, m)));
@@ -1135,8 +1164,54 @@ bool moves_commute(Move a, Move b) noexcept {
     return commute_table()[move_index(a)][move_index(b)];
 }
 
+// The face whose layer a paid turn moves or sides with: r -> R, M -> L.
+Face layer_face(char symbol) noexcept {
+    const auto index = move_names.find(symbol);
+    return static_cast<Face>(index < 12 ? index % 6 : 16 - index);
+}
+
+// With some powers of a symbol disabled, turns of one layer must not add up to
+// one of them, even when commuting turns or rotations stand between: F B S F and
+// F z F both make F2. Checked per found formula, where the whole word is known;
+// replay still accepts such formulas from files saved before this rule.
+bool assembles_disabled_turn(std::span<const Move> moves, std::uint8_t frame, const std::array<bool, 54>& allowed) {
+    struct Turn { Move move; int face; }; // which layer it turns, named in the first holding
+    // Besides turns of one axis, only half turns of slices commute.
+    const auto commute = [](const Turn& a, const Turn& b) {
+        return a.face % 3 == b.face % 3 ||
+            (a.move.is_slice() && b.move.is_slice() && a.move.power == 2 && b.move.power == 2);
+    };
+    std::vector<Turn> turns;
+    for (auto m : moves) {
+        if (m.is_rotation()) { frame = rotated_frame(frame, m); continue; }
+        const Turn last{m, static_cast<int>(logical_face(frame, layer_face(m.symbol)))};
+        // Bit p: this turn and some earlier ones add up to p, all seen from one side or from both.
+        unsigned one_side = 1u << m.power, both_sides = 0;
+        for (auto i = turns.size(); i-- > 0;) {
+            const auto& earlier = turns[i];
+            // Seen from the opposite side, a slice is the same layer turning the other way.
+            const bool reversed = earlier.face != last.face;
+            if (earlier.move.symbol != m.symbol || earlier.face % 3 != last.face % 3 || (reversed && !m.is_slice())) continue;
+            const auto between = std::span(turns).subspan(i + 1);
+            if (!std::ranges::all_of(between, [&](const Turn& t) { return commute(t, earlier); }) &&
+                !std::ranges::all_of(between, [&](const Turn& t) { return commute(t, last); })) break;
+            const int power = reversed ? 4 - earlier.move.power : earlier.move.power;
+            const auto plus = [power](unsigned sums) { return (sums << power | sums >> (4 - power)) & 15u; };
+            const unsigned same = reversed ? 0 : plus(one_side), mixed = plus(reversed ? one_side | both_sides : both_sides);
+            for (std::uint8_t p = 1; p < 4; ++p)
+                if (!allowed[move_index(Move{m.symbol, p})] && ((same | mixed) >> p & 1u || mixed >> (4 - p) & 1u)) return true;
+            one_side |= same;
+            both_sides |= mixed;
+        }
+        turns.push_back(last);
+    }
+    return false;
+}
+
 struct WorkerHalt {};
 struct TaskLocalCap {};
+
+Validation replay_solution(const PatternRequest&, const PatternSolution&);
 
 struct CursorState {
     std::array<std::uint16_t, 8> d{};
@@ -1324,10 +1399,28 @@ struct Search {
     struct WorkerContext {
         std::atomic<std::uint64_t>& global_nodes;
         std::atomic<int>& stop_code;
+        std::atomic<std::uint64_t>& available;
         std::function<void()> maybe_progress;
+        std::function<void()> publish_chunk;
         std::vector<PatternSolution> local_solutions;
+        std::size_t chunk_limit = 0;
         std::uint64_t local_nodes = 0;
         std::uint64_t flushed_nodes = 0;
+        std::uint64_t reserved_until = 0;
+
+        void flush_nodes() {
+            if (local_nodes != flushed_nodes) {
+                global_nodes.fetch_add(local_nodes - flushed_nodes, std::memory_order_relaxed);
+                flushed_nodes = local_nodes;
+            }
+        }
+        void release_budget() {
+            flush_nodes();
+            if (reserved_until > local_nodes) {
+                available.fetch_add(reserved_until - local_nodes, std::memory_order_relaxed);
+                reserved_until = local_nodes;
+            }
+        }
     };
     const PatternRequest& request;
     PatternReport& report;
@@ -1335,7 +1428,8 @@ struct Search {
     const std::vector<PatternState>& goals;
     std::vector<std::shared_ptr<const Bound>> bounds;
     std::shared_ptr<FastCursorTable> fast_table = std::make_shared<FastCursorTable>();
-    std::array<std::vector<RotationPath>, 24> rotations;
+    // The calling search owns both tables until every worker has joined.
+    std::span<const std::vector<RotationPath>> rotations;
     std::vector<RotationPath> root_rotations;
     struct PaidTransition {
         Move move;
@@ -1343,9 +1437,9 @@ struct Search {
         std::uint32_t effect_id = 0;
         std::uint8_t symbol_idx = 0;
     };
-    std::array<std::vector<PaidTransition>, 24> paid_transitions;
+    std::span<const std::vector<PaidTransition>> paid_transitions;
     PatternSolutionCallback callback;
-    std::vector<Move> path, paid_moves;
+    std::vector<Move> path;
     std::array<bool, 4> redundant_root_u{};
     std::array<bool, 54> allowed{};
     // Memo key layout: complete state, frame, remaining (4), grammar context
@@ -1382,11 +1476,14 @@ struct Search {
             tags[i] = tag(entry.hash);
         }
     } dead_ends;
+    std::vector<DeadTable> worker_caches;
     bool quotient_rotations = false;
     std::vector<MoveTransform> canonical_effects;
     bool prove_minimum = false;
     int first_solution_depth = -1;
     std::vector<std::uint8_t> constrained_symbols;
+    // Enabled rotation axes with their own cap; empty in ordinary requests.
+    std::string limited_axes;
     int used_rotations = 0;
     std::array<int, 18> used_symbols{};
     bool can_memoize = false;
@@ -1405,16 +1502,22 @@ struct Search {
     }
 
     // Worker clone: shares read-only tables/bounds, owns thread-local path & dead_ends.
-    Search(const Search& proto, WorkerContext& worker)
+    Search(const Search& proto, WorkerContext& worker, DeadTable& cache)
         : request(proto.request), report(proto.report), control(proto.control), goals(proto.goals),
           bounds(proto.bounds), fast_table(proto.fast_table), rotations(proto.rotations),
           root_rotations(proto.root_rotations), paid_transitions(proto.paid_transitions),
-          paid_moves(proto.paid_moves), redundant_root_u(proto.redundant_root_u), allowed(proto.allowed),
-          quotient_rotations(proto.quotient_rotations), canonical_effects(proto.canonical_effects),
+          redundant_root_u(proto.redundant_root_u), allowed(proto.allowed),
+          dead_ends(std::move(cache)), quotient_rotations(proto.quotient_rotations), canonical_effects(proto.canonical_effects),
           prove_minimum(proto.prove_minimum), constrained_symbols(proto.constrained_symbols),
+          limited_axes(proto.limited_axes),
           can_memoize(proto.can_memoize), target_d_(proto.target_d_), modulo_face_(proto.modulo_face_),
           worker_(&worker) {
-        if (can_memoize) dead_ends.resize(1u << 16);
+        if (can_memoize) {
+            // Reuse storage across depths, but never reuse a previous depth's
+            // decisions. An empty tag makes its corresponding key unreadable.
+            if (dead_ends.tags.empty()) dead_ends.resize(1u << 16);
+            else std::fill(dead_ends.tags.begin(), dead_ends.tags.end(), 0);
+        }
     }
 
     // A first paid turn of the modulo face that the pattern's symmetry makes redundant.
@@ -1507,6 +1610,30 @@ struct Search {
         }
     }
 
+    // Reserve before visiting, amortizing contention over a block. A zero
+    // balance can mean another worker still owns unused credit. All workers
+    // return unused credit before finishing a task or waiting to publish.
+    void reserve_nodes() {
+        worker_->flush_nodes();
+        for (;;) {
+            check_control();
+            auto left = worker_->available.load(std::memory_order_relaxed);
+            if (left) {
+                const auto take = std::min<std::uint64_t>(left, 1024);
+                if (worker_->available.compare_exchange_weak(left, left - take, std::memory_order_relaxed)) {
+                    worker_->reserved_until = worker_->local_nodes + take;
+                    return;
+                }
+            } else if (worker_->global_nodes.load(std::memory_order_relaxed) >= request.max_nodes) {
+                int expected = 0;
+                worker_->stop_code.compare_exchange_strong(expected, 3, std::memory_order_relaxed);
+                throw WorkerHalt{};
+            } else {
+                std::this_thread::yield();
+            }
+        }
+    }
+
     void count_node() {
         if (!worker_) {
             if (request.max_nodes && report.nodes >= request.max_nodes) throw Abort{PatternStop::NodeLimit};
@@ -1514,17 +1641,10 @@ struct Search {
             if ((report.nodes & 1023) == 0 || (request.max_nodes && report.nodes >= request.max_nodes)) control.check();
             return;
         }
+        if (request.max_nodes && worker_->local_nodes == worker_->reserved_until) reserve_nodes();
         ++worker_->local_nodes;
         if ((worker_->local_nodes & 1023) == 0) {
-            const auto added = worker_->local_nodes - worker_->flushed_nodes;
-            worker_->flushed_nodes = worker_->local_nodes;
-            const auto total = worker_->global_nodes.fetch_add(added, std::memory_order_relaxed) + added;
-            if (worker_->stop_code.load(std::memory_order_relaxed) != 0) throw WorkerHalt{};
-            if (request.max_nodes && total >= request.max_nodes) {
-                int expected = 0;
-                worker_->stop_code.compare_exchange_strong(expected, 3, std::memory_order_relaxed);
-                throw WorkerHalt{};
-            }
+            worker_->flush_nodes();
             check_control();
             if (worker_->maybe_progress) worker_->maybe_progress();
         }
@@ -1587,6 +1707,39 @@ struct Search {
                     return false;
         }
         return true;
+    }
+
+    // With a required bottom center, turning a tilted but otherwise finished
+    // cube upright already reaches the goal. No formula continues past it.
+    bool rotation_reaches_goal(const PatternState& state, const RotationPath& rotation) const {
+        if (!request.require_d_on_d || rotation.moves.empty() || goal_index(state, goals) < 0) return false;
+        auto frame = state.frame;
+        return std::ranges::any_of(rotation.moves, [&](Move m) {
+            frame = rotated_frame(frame, m);
+            return logical_face(frame, Face::D) == target_d_;
+        });
+    }
+
+    // Two words for the same initial frame are interchangeable only if the
+    // preferred one leaves at least as much budget for every later rotation.
+    void add_pre_rotation(const RotationPath& candidate) {
+        if (!rotation_within_limits(candidate)) return;
+        if (std::ranges::any_of(root_rotations, [&](const RotationPath& existing) {
+                return existing.frame == candidate.frame && rotation_within_limits(existing) &&
+                    rotation_dominates(existing, candidate, limited_axes);
+            })) return;
+        // Take the place of the first word this one supersedes; drop the rest.
+        auto superseded = [&](const RotationPath& existing) {
+            return existing.frame == candidate.frame && (!rotation_within_limits(existing) ||
+                rotation_dominates(candidate, existing, limited_axes));
+        };
+        const auto place = std::ranges::find_if(root_rotations, superseded);
+        if (place == root_rotations.end()) {
+            root_rotations.push_back(candidate);
+            return;
+        }
+        root_rotations.erase(std::remove_if(place + 1, root_rotations.end(), superseded), root_rotations.end());
+        *place = candidate;
     }
 
     void push_rotation_usage(const RotationPath& rotation) noexcept {
@@ -1677,6 +1830,11 @@ struct Search {
 
     bool canonical_trace() {
         if (!request.deduplicate_commuting || path.empty()) return true;
+        // Every different representative needs a first adjacent swap of
+        // distinct commuting tokens. With no such pair this path is unique.
+        if (std::adjacent_find(path.begin(), path.end(), [](Move a, Move b) {
+                return a != b && moves_commute(a, b);
+            }) == path.end()) return true;
         const auto& commutes = commute_table();
         // A history set grows forever in an unbounded stream. Instead choose
         // exactly one admissible topological ordering of this trace's
@@ -1689,71 +1847,147 @@ struct Search {
         std::vector<std::size_t> order(size);
         std::iota(order.begin(), order.end(), std::size_t{0});
         std::stable_sort(order.begin(), order.end(), [&](auto a, auto b) { return ids[a] < ids[b]; });
-        std::vector<std::vector<std::size_t>> predecessors(size);
-        for (std::size_t i = 0; i < size; ++i) for (std::size_t j = 0; j < i; ++j)
-            if (!commutes[ids[j]][ids[i]]) predecessors[i].push_back(j);
+        // A heap stack keeps long words off the native stack. For long
+        // traces test dependencies on demand instead of allocating O(n^2).
+        std::vector<std::vector<std::size_t>> predecessors;
+        if (size <= 256) {
+            predecessors.resize(size);
+            for (std::size_t i = 0; i < size; ++i) for (std::size_t j = 0; j < i; ++j)
+                if (!commutes[ids[j]][ids[i]]) predecessors[i].push_back(j);
+        }
         std::vector<bool> used(size);
-        std::vector<Move> candidate; candidate.reserve(size);
-        std::uint64_t probes = 0;
-        const auto start = pattern_start(request);
-        auto first = [&](auto&& self, const PatternState& state, int paid,
-                std::size_t rotation_begin, std::uint8_t rotation_frame) -> bool {
-            if ((++probes & 1023) == 0) check_control();
-            if (candidate.size() == size) return !candidate.back().is_rotation() && match_goal(state) >= 0;
+        auto blocked = [&](std::size_t i) {
+            if (!predecessors.empty())
+                return std::ranges::any_of(predecessors[i], [&](auto p) { return !used[p]; });
+            for (std::size_t j = 0; j < i; ++j)
+                if (!used[j] && !commutes[ids[j]][ids[i]]) return true;
+            return false;
+        };
+        struct TraceFrame {
+            PatternState state;
+            int paid;
+            std::size_t rotation_begin;
+            std::uint8_t rotation_frame;
+            std::size_t chosen, next_index = 0;
             int previous_id = -1;
-            for (auto i : order) {
-                if (used[i] || ids[i] == previous_id) continue;
-                previous_id = ids[i]; // Equal occurrences are interchangeable.
-                if (std::any_of(predecessors[i].begin(), predecessors[i].end(), [&](auto p) { return !used[p]; })) continue;
-                const auto move = path[i];
-                if (!move.is_rotation()) {
-                    const auto segment = std::span<const Move>(candidate).subspan(rotation_begin);
-                    bool valid_segment = false;
-                    const auto& rot_list = rotation_begin == 0 ? root_rotations : rotations[rotation_frame];
-                    for (const auto& rotation : rot_list)
-                        if (std::ranges::equal(segment, rotation.moves)) { valid_segment = true; break; }
-                    if (!valid_segment || redundant_same_symbol(candidate, move)) continue;
-                    if (violates_banned_commuting_triple(candidate, move)) continue;
-                    if (request.reject_alternating_triples && violates_alternating_triple(candidate, move)) continue;
-                    if (paid == 0 && redundant_root_turn(move, state.frame)) continue;
-                }
-                candidate.push_back(move);
-                bool valid = true;
-                if (move.is_rotation()) {
-                    const auto segment = std::span<const Move>(candidate).subspan(rotation_begin);
-                    valid = false;
-                    const auto& rot_list = rotation_begin == 0 ? root_rotations : rotations[rotation_frame];
-                    for (const auto& rotation : rot_list)
-                        if (rotation.moves.size() >= segment.size() &&
-                            std::equal(segment.begin(), segment.end(), rotation.moves.begin())) { valid = true; break; }
-                }
-                const auto next = apply_pattern(state, move);
-                if (!move.is_rotation() && candidate.size() < size && match_goal(next) >= 0) valid = false;
-                if (valid) {
-                    used[i] = true;
-                    if (self(self, next, paid + move.turn_cost(), move.is_rotation() ? rotation_begin : candidate.size(),
-                            move.is_rotation() ? rotation_frame : next.frame)) return true;
-                    used[i] = false;
-                }
+        };
+        std::vector<Move> candidate; candidate.reserve(size);
+        std::vector<TraceFrame> stack; stack.reserve(size + 1);
+        const auto start = pattern_start(request);
+        stack.push_back({start, 0, 0, start.frame, 0});
+        std::uint64_t probes = 0;
+        while (!stack.empty()) {
+            if ((++probes & 1023) == 0) check_control();
+            auto& f = stack.back();
+            if (candidate.size() == size || f.next_index == size) {
+                if (candidate.size() == size && !candidate.back().is_rotation() && match_goal(f.state) >= 0)
+                    return candidate == path;
+                if (candidate.empty()) break;
+                used[f.chosen] = false;
+                stack.pop_back();
                 candidate.pop_back();
+                continue;
+            }
+            const auto i = order[f.next_index++];
+            if (used[i] || ids[i] == f.previous_id) continue;
+            f.previous_id = ids[i]; // Equal occurrences are interchangeable.
+            if (blocked(i)) continue;
+            const auto& state = f.state;
+            const auto paid = f.paid;
+            const auto rotation_begin = f.rotation_begin;
+            const auto rotation_frame = f.rotation_frame;
+            const auto move = path[i];
+            if (!move.is_rotation()) {
+                const auto segment = std::span<const Move>(candidate).subspan(rotation_begin);
+                bool valid_segment = false;
+                const auto& rot_list = rotation_begin == 0 ? root_rotations : rotations[rotation_frame];
+                for (const auto& rotation : rot_list)
+                    if (std::ranges::equal(segment, rotation.moves)) { valid_segment = true; break; }
+                if (!valid_segment || redundant_same_symbol(candidate, move)) continue;
+                if (violates_banned_commuting_triple(candidate, move)) continue;
+                if (request.reject_alternating_triples && violates_alternating_triple(candidate, move)) continue;
+                if (paid == 0 && redundant_root_turn(move, state.frame)) continue;
+            }
+            candidate.push_back(move);
+            bool valid = true;
+            if (move.is_rotation()) {
+                const auto segment = std::span<const Move>(candidate).subspan(rotation_begin);
+                valid = false;
+                const auto& rot_list = rotation_begin == 0 ? root_rotations : rotations[rotation_frame];
+                for (const auto& rotation : rot_list)
+                    if (rotation.moves.size() >= segment.size() &&
+                        std::equal(segment.begin(), segment.end(), rotation.moves.begin())) { valid = true; break; }
+            }
+            const auto next = apply_pattern(state, move);
+            if (candidate.size() < size && match_goal(next) >= 0) valid = false;
+            if (valid) {
+                used[i] = true;
+                stack.push_back({next, paid + move.turn_cost(), move.is_rotation() ? rotation_begin : candidate.size(),
+                                 move.is_rotation() ? rotation_frame : next.frame, i});
+            } else {
+                candidate.pop_back();
+            }
+        }
+        throw std::logic_error("An emitted trace has no admissible representative.");
+    }
+
+    // Per-axis caps can leave several words for one change of holding. Emit
+    // only the smallest affordable spelling: shortest, then lexicographic. The
+    // canonical trace never increases that order either, so repeatedly taking
+    // the better formula ends at one that is emitted.
+    bool preferred_rotation_words() const {
+        if (limited_axes.empty() || std::ranges::none_of(path, &Move::is_rotation)) return true;
+        std::vector<Move> spelling;
+        std::array<int, 18> used{};
+        int probes = 0;
+        // Tries every word for the rotation slot starting at path[begin].
+        auto smaller = [&](auto&& self, std::size_t begin, std::uint8_t frame) -> bool {
+            if (begin == path.size())
+                return spelling.size() < path.size() || (spelling.size() == path.size() &&
+                    std::ranges::lexicographical_compare(spelling, path, {}, move_index, move_index));
+            auto next = frame;
+            auto end = begin;
+            while (path[end].is_rotation()) next = rotated_frame(next, path[end++]);
+            const auto size = spelling.size();
+            for (const auto& word : begin == 0 ? std::span<const RotationPath>(root_rotations) : rotations[frame]) {
+                if (word.frame != next) continue;
+                // Only pathological inputs get here; the cost is a repeated spelling.
+                if (++probes > 4096) return false;
+                for (auto m : word.moves) ++used[move_names.find(m.symbol)];
+                const bool affordable = std::ranges::all_of(limited_axes, [&](char axis) {
+                    const auto s = move_names.find(axis);
+                    return used[s] <= request.max_symbol_uses[s];
+                });
+                spelling.insert(spelling.end(), word.moves.begin(), word.moves.end());
+                spelling.push_back(path[end]);
+                const bool found = affordable && self(self, end + 1, move_transform(next, path[end]).next_frame);
+                spelling.resize(size);
+                for (auto m : word.moves) --used[move_names.find(m.symbol)];
+                if (found) return true;
             }
             return false;
         };
-        if (!first(first, start, 0, 0, start.frame))
-            throw std::logic_error("An emitted trace has no admissible representative.");
-        return candidate == path;
+        return !smaller(smaller, 0, pattern_start(request).frame);
     }
 
     void accept(const PatternState& state, int turns, int residual) {
-        if (!canonical_trace()) return;
+        if (request.forbid_consecutive_same_symbol &&
+            assembles_disabled_turn(path, pattern_start(request).frame, allowed)) return;
+        if (!canonical_trace() || !preferred_rotation_words()) return;
         PatternSolution solution{path, turns, cube::rotation_count(path), residual, state, false};
-        const auto verification = verify_pattern_solution(request, solution);
+        // enumerate_pattern already checked the immutable input, including
+        // colored-piece feasibility. Still replay every output independently.
+        const auto verification = replay_solution(request, solution);
         if (!verification) throw std::logic_error("Independent pattern result verification failed: " + verification.message);
         solution.verified = true;
         if (worker_) {
             worker_->local_solutions.push_back(std::move(solution));
             if (request.max_results && worker_->local_solutions.size() >= request.max_results)
                 throw TaskLocalCap{};
+            if (worker_->local_solutions.size() >= worker_->chunk_limit) {
+                worker_->release_budget();
+                worker_->publish_chunk();
+            }
             return;
         }
         if (first_solution_depth < 0) first_solution_depth = turns;
@@ -1763,6 +1997,28 @@ struct Search {
         if (callback) callback(solution);
         control.check();
         if (request.max_results && report.results >= request.max_results) throw Abort{PatternStop::ResultLimit};
+    }
+
+    // Cheap rejections come first: most transitions end here, so the child
+    // state is not even constructed for them.
+    bool enter_transition(const PatternState& oriented, const CursorState& cursor, const PaidTransition& transition,
+                          int turns, int next_rem, CursorState& next_cur) const {
+        const auto sym = transition.symbol_idx;
+        if (request.max_symbol_uses[sym] >= 0 && used_symbols[sym] >= request.max_symbol_uses[sym]) return false;
+        const auto m = transition.move;
+        if (redundant_same_symbol(m)) return false;
+        if (violates_banned_commuting_triple(path, m)) return false;
+        if (request.reject_alternating_triples && violates_alternating_triple(path, m)) return false;
+        if (turns == 0 && redundant_root_turn(m, oriented.frame)) return false;
+        return advance_fast_cursors(cursor, transition.effect_id, transition.transform->next_frame, next_rem, next_cur);
+    }
+
+    bool make_child(const PatternState& oriented, const PaidTransition& transition, int next_rem,
+                    PatternState& child) const {
+        InversePieces inv;
+        apply_effect_with_inv(oriented, *transition.transform, child, inv);
+        child.frame = transition.transform->next_frame;
+        return slow_bounds_pass(child, inv, next_rem);
     }
 
     bool visit(const PatternState& state, const CursorState& cursor, int turns, int bound) {
@@ -1788,7 +2044,7 @@ struct Search {
         bool has_completion = false;
         const auto& active_rotations = turns == 0 ? root_rotations : rotations[state.frame];
         for (const auto& rotation : active_rotations) {
-            if (!rotation_within_limits(rotation)) continue;
+            if (!rotation_within_limits(rotation) || rotation_reaches_goal(state, rotation)) continue;
             const auto old_size = path.size();
             path.insert(path.end(), rotation.moves.begin(), rotation.moves.end());
             push_rotation_usage(rotation);
@@ -1797,21 +2053,12 @@ struct Search {
             // logical-center model. Base coordinates in cursor are unchanged!
             oriented.frame = rotation.frame;
             for (const auto& transition : paid_transitions[oriented.frame]) {
-                const auto sym = transition.symbol_idx;
-                if (request.max_symbol_uses[sym] >= 0 && used_symbols[sym] >= request.max_symbol_uses[sym]) continue;
-                const auto m = transition.move;
-                if (redundant_same_symbol(m)) continue;
-                if (violates_banned_commuting_triple(path, m)) continue;
-                if (request.reject_alternating_triples && violates_alternating_triple(path, m)) continue;
-                if (turns == 0 && redundant_root_turn(m, oriented.frame)) continue;
                 CursorState next_cur;
-                if (!advance_fast_cursors(cursor, transition.effect_id, transition.transform->next_frame, next_rem, next_cur))
-                    continue;
+                if (!enter_transition(oriented, cursor, transition, turns, next_rem, next_cur)) continue;
                 PatternState child;
-                InversePieces inv;
-                apply_effect_with_inv(oriented, *transition.transform, child, inv);
-                child.frame = transition.transform->next_frame;
-                if (!slow_bounds_pass(child, inv, next_rem)) continue;
+                if (!make_child(oriented, transition, next_rem, child)) continue;
+                const auto m = transition.move;
+                const auto sym = transition.symbol_idx;
                 path.push_back(m);
                 ++used_symbols[sym];
                 has_completion |= visit(child, next_cur, turns + 1, bound);
@@ -1829,6 +2076,113 @@ struct Search {
         return has_completion;
     }
 
+    // Walk an ordered prefix on the heap. Ordinary parallel searches stop
+    // at a shallow frontier. Very deep requests use the same iterator until
+    // both the recursive DFS and the optional existence probe fit the stack.
+    // `consume` reports whether its subtree has a completion. `remember` reuses
+    // failed prefixes as visit() does; it needs the subtree finished on return.
+    template<class Consume>
+    void for_prefixes(const PatternState& start, const CursorState& cursor, int bound, int cut, bool remember,
+                      Consume consume) {
+        struct Frame {
+            PatternState state;
+            CursorState cursor;
+            std::size_t rotation = 0, transition = 0;
+            bool has_completion = false, insert = false;
+            DeadEntry key{};
+        };
+        std::vector<Frame> stack{{start, cursor}};
+        while (!stack.empty()) {
+            auto& f = stack.back();
+            const int turns = static_cast<int>(stack.size()) - 1;
+            const auto& choices = turns == 0 ? root_rotations : rotations[f.state.frame];
+            if (!f.rotation && !f.transition) {
+                count_node();
+                if (match_goal(f.state) >= 0) f.rotation = choices.size();
+                else if (remember) {
+                    f.key = dead_key(f.state, bound - turns, turns == 0);
+                    f.insert = !dead_ends.contains(f.key);
+                    if (!f.insert) f.rotation = choices.size();
+                }
+            }
+            if (f.rotation == choices.size()) {
+                const bool completed = f.has_completion;
+                if (f.insert && !completed) dead_ends.insert(f.key);
+                stack.pop_back();
+                if (!stack.empty()) {
+                    stack.back().has_completion |= completed;
+                    --used_symbols[move_names.find(path.back().symbol)];
+                    path.pop_back();
+                }
+                continue;
+            }
+            const auto& rotation = choices[f.rotation];
+            if (!f.transition) {
+                if (!rotation_within_limits(rotation) || rotation_reaches_goal(f.state, rotation)) { ++f.rotation; continue; }
+                path.insert(path.end(), rotation.moves.begin(), rotation.moves.end());
+                push_rotation_usage(rotation);
+            }
+            const auto& moves = paid_transitions[rotation.frame];
+            if (f.transition == moves.size()) {
+                pop_rotation_usage(rotation);
+                path.resize(path.size() - rotation.moves.size());
+                ++f.rotation;
+                f.transition = 0;
+                continue;
+            }
+            auto oriented = f.state;
+            oriented.frame = rotation.frame;
+            const auto& t = moves[f.transition++];
+            Frame child;
+            const int left = bound - turns - 1;
+            if (!enter_transition(oriented, f.cursor, t, turns, left, child.cursor) ||
+                !make_child(oriented, t, left, child.state)) continue;
+            path.push_back(t.move);
+            ++used_symbols[t.symbol_idx];
+            if (turns + 1 == cut) {
+                f.has_completion |= consume(child.state, child.cursor);
+                --used_symbols[t.symbol_idx];
+                path.pop_back();
+            } else {
+                // Bound actual working storage, not the requested depth.
+                if (stack.size() >= 65536) throw Abort{PatternStop::ResourceLimit};
+                stack.push_back(child);
+            }
+        }
+    }
+
+    int frontier_depth(int depth) const {
+        int cut = root_rotations.size() > 1 ? 1 : 2;
+        // Broad targets can fill a whole output chunk in one subtree. Split
+        // those subtrees further so ordered publication doesn't serialize DFS.
+        if (request.max_results && request.max_results <= 4096) return cut;
+        const auto& p = request.pattern;
+        auto known = [](const auto& a) { return std::ranges::count_if(a, [](int v) { return v >= 0; }); };
+        if (report.results < 8192 && known(p.cp) + known(p.ep) + known(p.co) + known(p.eo) > 6) return cut;
+        const auto& moves = paid_transitions[p.frame];
+        std::size_t fanout = moves.size() * rotations[p.frame].size();
+        if (rotations[p.frame].size() == 1 && request.forbid_consecutive_same_symbol) {
+            std::array<int, 18> counts{};
+            for (const auto& t : moves) ++counts[t.symbol_idx];
+            int minimum = 3;
+            for (int n : counts) if (n) minimum = std::min(minimum, n);
+            fanout -= minimum;
+        }
+        std::size_t width = root_rotations.size() * moves.size();
+        for (int i = 1; i < cut; ++i) width *= fanout;
+        // Keep the frontier small for short searches. Each suffix should
+        // still contain enough work to amortize queue and publication costs.
+        int tail = 2;
+        if (fanout > 1) {
+            for (auto leaves = fanout * fanout; leaves <= 16384 / fanout; leaves *= fanout) ++tail;
+        }
+        while (fanout > 1 && cut < depth - tail && width <= 16384 / fanout) {
+            ++cut;
+            width *= fanout;
+        }
+        return cut;
+    }
+
     void run_depth_parallel(const PatternState& start, const CursorState& root_cursor, int depth) {
         struct FrontierTask {
             std::vector<Move> prefix;
@@ -1838,74 +2192,12 @@ struct Search {
             int used_rot = 0;
             std::array<int, 18> used_sym{};
         };
-        const int frontier_depth = (root_rotations.size() > 1) ? 1 : 2;
+        const int cut = frontier_depth(depth);
         std::vector<FrontierTask> tasks;
-        count_node();
-        for (const auto& rotation : root_rotations) {
-            if (!rotation_within_limits(rotation)) continue;
-            push_rotation_usage(rotation);
-            auto oriented = start;
-            oriented.frame = rotation.frame;
-            for (const auto& transition : paid_transitions[oriented.frame]) {
-                const auto sym = transition.symbol_idx;
-                if (request.max_symbol_uses[sym] >= 0 && used_symbols[sym] >= request.max_symbol_uses[sym]) continue;
-                const auto m = transition.move;
-                if (redundant_same_symbol(rotation.moves, m)) continue;
-                if (request.reject_alternating_triples && violates_alternating_triple(rotation.moves, m)) continue;
-                if (redundant_root_turn(m, oriented.frame)) continue;
-                CursorState cur1;
-                if (!advance_fast_cursors(root_cursor, transition.effect_id, transition.transform->next_frame, depth - 1, cur1))
-                    continue;
-                PatternState child1;
-                InversePieces inv1;
-                apply_effect_with_inv(oriented, *transition.transform, child1, inv1);
-                child1.frame = transition.transform->next_frame;
-                if (!slow_bounds_pass(child1, inv1, depth - 1)) continue;
-                auto prefix1 = rotation.moves;
-                prefix1.push_back(m);
-                ++used_symbols[sym];
-                if (frontier_depth == 1) {
-                    tasks.push_back({std::move(prefix1), child1, cur1, 1, used_rotations, used_symbols});
-                    --used_symbols[sym];
-                    continue;
-                }
-                count_node();
-                if (match_goal(child1) < 0) {
-                    for (const auto& rot1 : rotations[child1.frame]) {
-                        if (!rotation_within_limits(rot1)) continue;
-                        push_rotation_usage(rot1);
-                        auto oriented1 = child1;
-                        oriented1.frame = rot1.frame;
-                        auto prefix1r = prefix1;
-                        prefix1r.insert(prefix1r.end(), rot1.moves.begin(), rot1.moves.end());
-                        for (const auto& t2 : paid_transitions[oriented1.frame]) {
-                            const auto sym2 = t2.symbol_idx;
-                            if (request.max_symbol_uses[sym2] >= 0 && used_symbols[sym2] >= request.max_symbol_uses[sym2]) continue;
-                            const auto m2 = t2.move;
-                            if (redundant_same_symbol(prefix1r, m2)) continue;
-                            if (violates_banned_commuting_triple(prefix1r, m2)) continue;
-                            if (request.reject_alternating_triples && violates_alternating_triple(prefix1r, m2)) continue;
-                            CursorState cur2;
-                            if (!advance_fast_cursors(cur1, t2.effect_id, t2.transform->next_frame, depth - 2, cur2))
-                                continue;
-                            PatternState child2;
-                            InversePieces inv2;
-                            apply_effect_with_inv(oriented1, *t2.transform, child2, inv2);
-                            child2.frame = t2.transform->next_frame;
-                            if (!slow_bounds_pass(child2, inv2, depth - 2)) continue;
-                            auto prefix2 = prefix1r;
-                            prefix2.push_back(m2);
-                            ++used_symbols[sym2];
-                            tasks.push_back({std::move(prefix2), child2, cur2, 2, used_rotations, used_symbols});
-                            --used_symbols[sym2];
-                        }
-                        pop_rotation_usage(rot1);
-                    }
-                }
-                --used_symbols[sym];
-            }
-            pop_rotation_usage(rotation);
-        }
+        for_prefixes(start, root_cursor, depth, cut, false, [&](const PatternState& state, const CursorState& cursor) {
+            tasks.push_back({path, state, cursor, cut, used_rotations, used_symbols});
+            return true;
+        });
         if (tasks.empty()) return;
         if (tasks.size() == 1) {
             path = std::move(tasks[0].prefix);
@@ -1924,40 +2216,59 @@ struct Search {
         std::vector<TaskSlot> slots(tasks.size());
         std::atomic<std::size_t> next_task{0};
         std::atomic<std::uint64_t> global_nodes{report.nodes};
+        std::atomic<std::uint64_t> available{request.max_nodes ? request.max_nodes - report.nodes : 0};
         std::atomic<int> stop_code{0}; // 1=Cancel, 2=Time, 3=Node, 4=Result, 5=Error
         std::mutex flush_mutex;
+        std::condition_variable turn_changed;
         std::size_t next_flush = 0;
-        std::string worker_error;
+        std::exception_ptr worker_error;
 
+        // Separate space for active chunks and completed, out-of-order tails.
+        // The head task never waits on the latter, so it can always advance.
+        const auto worker_count = std::min(tasks.size(), recommended_worker_count(false));
+        std::size_t max_rotation = 0;
+        for (const auto& list : rotations) for (const auto& r : list)
+            max_rotation = std::max(max_rotation, r.moves.size());
+        for (const auto& r : root_rotations) max_rotation = std::max(max_rotation, r.moves.size());
+        const auto row_bytes = sizeof(PatternSolution) + sizeof(Move) * (1 + max_rotation) * std::size_t(depth);
+        const auto pending_limit = (8u << 20) / row_bytes;
+        const auto chunk_limit = std::clamp<std::size_t>(pending_limit / worker_count, 1, 4096);
+        std::size_t pending = 0;
+
+        auto publish = [&](std::vector<PatternSolution>& sols) {
+            for (auto& sol : sols) {
+                if (first_solution_depth < 0) first_solution_depth = sol.turn_cost;
+                sol.optimality_proven = prove_minimum && sol.turn_cost == first_solution_depth;
+                ++report.results;
+                if (request.collect_solutions) report.solutions.push_back(std::move(sol));
+                if (callback) callback(request.collect_solutions ? report.solutions.back() : sol);
+                if (request.max_results && report.results >= request.max_results) {
+                    int expected = 0;
+                    stop_code.compare_exchange_strong(expected, 4, std::memory_order_relaxed);
+                    break;
+                }
+                if (request.cancelled && request.cancelled()) {
+                    int expected = 0;
+                    stop_code.compare_exchange_strong(expected, 1, std::memory_order_relaxed);
+                    break;
+                }
+                if (request.time_limit.count() > 0 && Clock::now() - control.start >= request.time_limit) {
+                    int expected = 0;
+                    stop_code.compare_exchange_strong(expected, 2, std::memory_order_relaxed);
+                    break;
+                }
+            }
+            sols.clear();
+        };
         auto flush_ready = [&]() {
             while (next_flush < slots.size() && slots[next_flush].done &&
                    stop_code.load(std::memory_order_relaxed) == 0) {
-                auto& sols = slots[next_flush].solutions;
-                for (auto& sol : sols) {
-                    if (first_solution_depth < 0) first_solution_depth = sol.turn_cost;
-                    sol.optimality_proven = prove_minimum && sol.turn_cost == first_solution_depth;
-                    ++report.results;
-                    if (request.collect_solutions) report.solutions.push_back(sol);
-                    if (callback) callback(sol);
-                    if (request.max_results && report.results >= request.max_results) {
-                        int expected = 0;
-                        stop_code.compare_exchange_strong(expected, 4, std::memory_order_relaxed);
-                        break;
-                    }
-                    if (request.cancelled && request.cancelled()) {
-                        int expected = 0;
-                        stop_code.compare_exchange_strong(expected, 1, std::memory_order_relaxed);
-                        break;
-                    }
-                    if (request.time_limit.count() > 0 && Clock::now() - control.start >= request.time_limit) {
-                        int expected = 0;
-                        stop_code.compare_exchange_strong(expected, 2, std::memory_order_relaxed);
-                        break;
-                    }
-                }
-                sols.clear();
+                auto batch = std::move(slots[next_flush].solutions);
+                pending -= batch.capacity();
+                publish(batch);
                 ++next_flush;
             }
+            turn_changed.notify_all();
         };
         std::atomic<Clock::duration::rep> last_tick{control.last_progress.time_since_epoch().count()};
         auto maybe_progress = [&]() {
@@ -1975,47 +2286,65 @@ struct Search {
             }
         };
 
-        const std::size_t max_workers = recommended_worker_count(false);
-        const std::size_t worker_count = std::min<std::size_t>(tasks.size(), max_workers);
+        worker_caches.resize(worker_count);
         {
             std::vector<std::jthread> pool;
             pool.reserve(worker_count);
             for (std::size_t w = 0; w < worker_count; ++w) {
-                pool.emplace_back([&]() {
-                    apply_worker_thread_priority();
-                    WorkerContext wctx{global_nodes, stop_code, maybe_progress, {}, 0, 0};
-                    Search worker(*this, wctx);
-                    for (;;) {
-                        if (stop_code.load(std::memory_order_relaxed) != 0) break;
-                        const auto idx = next_task.fetch_add(1, std::memory_order_relaxed);
-                        if (idx >= tasks.size()) break;
-                        wctx.local_solutions.clear();
-                        worker.path = tasks[idx].prefix;
-                        worker.used_rotations = tasks[idx].used_rot;
-                        worker.used_symbols = tasks[idx].used_sym;
-                        bool completed = true;
-                        try {
-                            worker.visit(tasks[idx].state, tasks[idx].cursor, tasks[idx].turns, depth);
-                        } catch (const TaskLocalCap&) {
-                            // This single task alone already reached request.max_results.
-                        } catch (const WorkerHalt&) {
-                            completed = false;
-                        } catch (const std::exception& e) {
-                            completed = false;
-                            std::lock_guard lock(flush_mutex);
-                            if (worker_error.empty()) worker_error = e.what();
-                            stop_code.store(5, std::memory_order_relaxed);
+                pool.emplace_back([&, w]() {
+                    // Keep the lock across the catch if publishing fails: another
+                    // worker must never retry a partially published slot.
+                    std::unique_lock lock(flush_mutex, std::defer_lock);
+                    try {
+                        apply_worker_thread_priority();
+                        WorkerContext wctx{global_nodes, stop_code, available, maybe_progress, {}, {}, chunk_limit};
+                        Search worker(*this, wctx, worker_caches[w]);
+                        std::size_t idx = 0;
+                        wctx.publish_chunk = [&] {
+                            lock.lock();
+                            while (idx != next_flush && !stop_code.load(std::memory_order_relaxed))
+                                turn_changed.wait_for(lock, std::chrono::milliseconds(10));
+                            if (!stop_code.load(std::memory_order_relaxed)) publish(wctx.local_solutions);
+                            lock.unlock();
+                            worker.check_control();
+                        };
+                        for (;;) {
+                            if (stop_code.load(std::memory_order_relaxed) != 0) break;
+                            idx = next_task.fetch_add(1, std::memory_order_relaxed);
+                            if (idx >= tasks.size()) break;
+                            wctx.local_solutions.clear();
+                            worker.path = tasks[idx].prefix;
+                            worker.used_rotations = tasks[idx].used_rot;
+                            worker.used_symbols = tasks[idx].used_sym;
+                            bool completed = true;
+                            try {
+                                worker.visit(tasks[idx].state, tasks[idx].cursor, tasks[idx].turns, depth);
+                            } catch (const TaskLocalCap&) {
+                                // This single task alone already reached request.max_results.
+                            } catch (const WorkerHalt&) {
+                                completed = false;
+                            }
+                            wctx.release_budget();
+                            if (!completed) break;
+                            lock.lock();
+                            while (idx != next_flush && pending + wctx.local_solutions.capacity() > pending_limit &&
+                                   !stop_code.load(std::memory_order_relaxed))
+                                turn_changed.wait_for(lock, std::chrono::milliseconds(10));
+                            if (stop_code.load(std::memory_order_relaxed)) break;
+                            pending += wctx.local_solutions.capacity();
+                            slots[idx].solutions = std::move(wctx.local_solutions);
+                            slots[idx].done = true;
+                            flush_ready();
+                            lock.unlock();
                         }
-                        const auto rem = wctx.local_nodes - wctx.flushed_nodes;
-                        if (rem > 0) {
-                            wctx.flushed_nodes = wctx.local_nodes;
-                            global_nodes.fetch_add(rem, std::memory_order_relaxed);
-                        }
-                        if (!completed) break;
-                        std::lock_guard lock(flush_mutex);
-                        slots[idx].solutions = std::move(wctx.local_solutions);
-                        slots[idx].done = true;
-                        flush_ready();
+                        // Keep storage only for a following depth. Otherwise each worker
+                        // releases its own, cheaper than one thread freeing them all.
+                        if (depth != request.max_turns && !stop_code.load(std::memory_order_relaxed))
+                            worker_caches[w] = std::move(worker.dead_ends);
+                    } catch (...) {
+                        if (stop_code.exchange(5, std::memory_order_relaxed) != 5)
+                            worker_error = std::current_exception();
+                        turn_changed.notify_all();
                     }
                 });
             }
@@ -2026,7 +2355,7 @@ struct Search {
         if (stopped == 2) throw Abort{PatternStop::TimeLimit};
         if (stopped == 3) throw Abort{PatternStop::NodeLimit};
         if (stopped == 4) throw Abort{PatternStop::ResultLimit};
-        if (stopped == 5) throw std::logic_error(worker_error);
+        if (worker_error) std::rethrow_exception(worker_error);
     }
 };
 
@@ -2154,6 +2483,11 @@ Face modulo_face(const PatternRequest& request) noexcept {
 
 Validation verify_pattern_solution(const PatternRequest& request, const PatternSolution& solution) {
     if (auto v = validate_pattern(request.pattern); !v) return v;
+    return replay_solution(request, solution);
+}
+
+namespace {
+Validation replay_solution(const PatternRequest& request, const PatternSolution& solution) {
     if (solution.turn_cost < request.min_turns || (request.max_turns >= 0 && solution.turn_cost > request.max_turns))
         return {false, "Result cost is outside the requested interval."};
     if (solution.turn_cost != cube::turn_count(solution.moves) || solution.rotations != cube::rotation_count(solution.moves))
@@ -2201,6 +2535,10 @@ Validation verify_pattern_solution(const PatternRequest& request, const PatternS
             return {false, "Result contains a forbidden alternating triple."};
     }
     const auto start = pattern_start(request);
+    // As in the search: a formula ends with a turn, so the last turn itself
+    // has to leave the required bottom center on D.
+    if (!solution.moves.empty() && solution.moves.back().is_rotation())
+        return {false, "Result ends with a whole-cube rotation."};
     const auto goals = make_goals(request);
     const Face target_d = logical_face(request.pattern.frame, Face::D);
     static const VerificationGeometry independent;
@@ -2227,6 +2565,8 @@ Validation verify_pattern_solution(const PatternRequest& request, const PatternS
     return {};
 }
 
+} // namespace
+
 PatternReport enumerate_pattern(const PatternRequest& request, PatternSolutionCallback on_solution, PatternProgressCallback on_progress) {
     PatternReport report;
     Control control{request, report, std::move(on_progress)};
@@ -2250,7 +2590,7 @@ PatternReport enumerate_pattern(const PatternRequest& request, PatternSolutionCa
         const auto start = pattern_start(request);
         Search search{request, report, control, goals};
         search.callback = std::move(on_solution);
-        std::vector<Move> effective_allowed;
+        std::vector<Move> effective_allowed, paid_moves;
         effective_allowed.reserve(request.allowed_moves.size());
         for (auto m : request.allowed_moves) {
             const auto sym_pos = move_names.find(m.symbol);
@@ -2259,23 +2599,21 @@ PatternReport enumerate_pattern(const PatternRequest& request, PatternSolutionCa
             auto index = move_index(m);
             if (!search.allowed[index]) {
                 effective_allowed.push_back(m);
-                if (!m.is_rotation()) search.paid_moves.push_back(m);
+                if (!m.is_rotation()) paid_moves.push_back(m);
                 search.allowed[index] = true;
             }
         }
-        search.rotations = rotation_closures(effective_allowed);
+        for (auto s : search.constrained_symbols)
+            if (s >= 15 && (search.allowed[3 * s] || search.allowed[3 * s + 1] || search.allowed[3 * s + 2]))
+                search.limited_axes += move_names[s];
+        const auto rotations = rotation_closures(effective_allowed, search.limited_axes);
+        search.rotations = rotations;
         search.root_rotations = search.rotations[start.frame];
         const auto pre_rot = effective_pre_rotation(request);
         if (pre_rot == PatternPreRotation::YOnly) {
-            std::array<bool, 24> seen_frames{};
-            for (const auto& r : search.root_rotations) seen_frames[r.frame] = true;
             for (std::uint8_t p = 1; p <= 3; ++p) {
                 const Move ym{'y', p};
-                const auto nf = rotated_frame(start.frame, ym);
-                if (!seen_frames[nf]) {
-                    seen_frames[nf] = true;
-                    search.root_rotations.push_back({nf, {ym}});
-                }
+                search.add_pre_rotation({rotated_frame(start.frame, ym), {ym}});
             }
         } else if (pre_rot == PatternPreRotation::All24) {
             static const std::array<Move, 9> all_rots = {{
@@ -2283,38 +2621,50 @@ PatternReport enumerate_pattern(const PatternRequest& request, PatternSolutionCa
                 {'y', 1}, {'y', 2}, {'y', 3},
                 {'z', 1}, {'z', 2}, {'z', 3},
             }};
-            static const auto full_closures = rotation_closures(all_rots);
-            std::array<bool, 24> seen_frames{};
-            for (const auto& r : search.root_rotations) seen_frames[r.frame] = true;
-            for (const auto& r : full_closures[start.frame]) {
-                if (!seen_frames[r.frame]) {
-                    seen_frames[r.frame] = true;
-                    search.root_rotations.push_back(r);
-                }
+            // All24 accepts one or two leading tokens. Test budgets before
+            // merging equivalent frames: e.g. x' y and y z' use different axes.
+            for (auto a : all_rots)
+                search.add_pre_rotation({rotated_frame(start.frame, a), {a}});
+            for (auto a : all_rots) for (auto b : all_rots) {
+                if (a.symbol == b.symbol) continue;
+                const auto frame = rotated_frame(rotated_frame(start.frame, a), b);
+                search.add_pre_rotation({frame, {a, b}});
             }
         }
-        // Assign dense effect IDs to unique paid transforms for O(1) incremental cursors.
+        // Ordinary roots are already reachable from the input. Preserve BFS
+        // order for existing probes, and seed extra pre-rotated holdings too.
+        // Close under wide/slice turns as well as free rotations before
+        // omitting unreachable effects from the cursor tables.
+        const auto roots = std::span<const RotationPath>(search.root_rotations);
+        const bool extra_root_frames = !std::ranges::all_of(roots, [&](const RotationPath& root) {
+            return std::ranges::find(rotations[start.frame], root.frame, &RotationPath::frame) !=
+                rotations[start.frame].end();
+        });
+        const auto frames = reachable_frames_from(effective_allowed, extra_root_frames ? roots : roots.first(1));
         std::unordered_map<std::string, std::uint32_t> effect_ids;
         std::vector<MoveTransform> forward_transforms;
-        for (int frame = 0; frame < 24; ++frame) {
-            for (auto move : search.paid_moves) {
-                const auto& t = move_transform(static_cast<std::uint8_t>(frame), move);
+        std::array<std::vector<Search::PaidTransition>, 24> paid_transitions;
+        for (auto frame : frames) {
+            for (auto move : paid_moves) {
+                const auto& t = move_transform(frame, move);
                 const auto key = transform_key(t);
                 auto [it, inserted] = effect_ids.emplace(key, static_cast<std::uint32_t>(forward_transforms.size()));
                 if (inserted) forward_transforms.push_back(t);
                 const auto sym_idx = static_cast<std::uint8_t>(move_names.find(move.symbol));
-                search.paid_transitions[frame].push_back({move, &t, it->second, sym_idx});
+                paid_transitions[frame].push_back({move, &t, it->second, sym_idx});
             }
         }
+        search.paid_transitions = paid_transitions;
         const bool has_usage_limits = request.max_rotations >= 0 || !search.constrained_symbols.empty();
+        // Without usage limits merging can only replace a word or add a
+        // frame. Extra roots fall outside the proof cached by initial frame.
         search.quotient_rotations = !has_usage_limits && !request.require_d_on_d && request.memoize_dead_ends &&
-            request.quotient_free_rotations &&
-            can_quotient_free_rotations(effective_allowed, start.frame, search.rotations);
+            request.quotient_free_rotations && !extra_root_frames &&
+            can_quotient_free_rotations(effective_allowed, start.frame, frames, rotations);
         report.free_rotation_quotient = search.quotient_rotations;
         if (search.quotient_rotations) {
-            const auto frames = reachable_frames_from(effective_allowed, start.frame);
             std::unordered_set<std::string> seen;
-            for (auto m : search.paid_moves) for (auto frame : frames) {
+            for (auto m : paid_moves) for (auto frame : frames) {
                 const auto& t = move_transform(frame, m);
                 if (seen.insert(transform_key(t)).second) search.canonical_effects.push_back(t);
             }
@@ -2325,7 +2675,7 @@ PatternReport enumerate_pattern(const PatternRequest& request, PatternSolutionCa
             report.root_u_symmetric = search.redundant_root_u[1];
         }
         control.check(true);
-        if (search.match_goal(start) < 0 && request.max_turns != 0 && !search.paid_moves.empty()) {
+        if (search.match_goal(start) < 0 && request.max_turns != 0 && !paid_moves.empty()) {
             // Pass effective_allowed when building bounds if zero-budget symbols/rotations were stripped.
             PatternRequest bound_req = request;
             bound_req.allowed_moves = effective_allowed;
@@ -2344,14 +2694,21 @@ PatternReport enumerate_pattern(const PatternRequest& request, PatternSolutionCa
             control.check(true, true);
             search.visit(start, root_cursor, 0, 0);
             report.completed_depth = request.max_turns < 0 ? 0 : request.max_turns;
-        } else if (search.paid_moves.empty() || lower == std::numeric_limits<int>::max() ||
+        } else if (paid_moves.empty() || lower == std::numeric_limits<int>::max() ||
                    (request.max_turns >= 0 && lower > request.max_turns)) {
             report.completed_depth = request.max_turns < 0 ? 0 : request.max_turns;
         } else {
             const std::size_t workers = recommended_worker_count(false);
             for (int depth = std::max(request.min_turns, lower);;) {
                 control.depth = depth; control.check(true, true);
-                if (workers >= 2 && depth >= 5 && (request.max_nodes == 0 || request.max_nodes >= 100'000))
+                constexpr int recursive_tail = 128;
+                if (depth > recursive_tail) {
+                    const int cut = depth - recursive_tail;
+                    search.for_prefixes(start, root_cursor, depth, cut, search.can_memoize,
+                                        [&](const PatternState& state, const CursorState& cursor) {
+                        return search.visit(state, cursor, cut, depth);
+                    });
+                } else if (workers >= 2 && depth >= 5 && (request.max_nodes == 0 || request.max_nodes >= 100'000))
                     search.run_depth_parallel(start, root_cursor, depth);
                 else
                     search.visit(start, root_cursor, 0, depth);
@@ -2364,6 +2721,8 @@ PatternReport enumerate_pattern(const PatternRequest& request, PatternSolutionCa
         report.stop = PatternStop::Exhausted;
     } catch (const Abort& abort) {
         report.stop = abort.reason;
+        if (abort.reason == PatternStop::ResourceLimit)
+            report.message = "Formula search reached its working storage limit before exhaustion.";
     } catch (const std::invalid_argument& e) {
         report.stop = PatternStop::InvalidInput; report.message = e.what();
     }

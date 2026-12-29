@@ -1,5 +1,6 @@
 add_executable(CubeExplorerEngine main.cpp)
 target_link_libraries(CubeExplorerEngine PRIVATE cube_core Qt6::Core)
+target_compile_definitions(CubeExplorerEngine PRIVATE CUBE_VERSION="${PROJECT_VERSION}")
 if(MINGW)
   target_compile_options(CubeExplorerEngine PRIVATE -Wall -Wextra -Wpedantic)
 endif()

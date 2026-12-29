@@ -17,6 +17,9 @@ for row in manifest:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
     assert file.stat().st_size == row["bytes"] and digest == row["sha256"], row["path"]
 
+for name in ("README.en.md", "help/index.html", "help/index.en.html"):
+    assert (release / name).read_bytes() == (root / name).read_bytes(), f"{name}: outdated copy"
+
 class HelpLinks(HTMLParser):
     def __init__(self):
         super().__init__()
@@ -49,7 +52,9 @@ for file in (release / "corresponding-source.zip", root / "dist/CubeExplorerMode
         assert archive.testzip() is None, file
         if file.name == "corresponding-source.zip":
             for name in ("src/core/model.cpp", "src/core/twophase.cpp", "src/core/pattern.cpp", "src/core/optimal.cpp",
-                         "src/core/template_search.cpp", "include/cube/template_search.hpp", "tests/user_regression_tests.cpp",
+                         "src/core/template_search.cpp", "src/core/metric_solver.cpp", "src/core/symmetry_search.cpp",
+                         "src/app/web_server.cpp", "src/app/symmetry_editor_dialog.cpp", "tests/metric_solver_tests.cpp",
+                         "tests/symmetry_search_tests.cpp", "README.en.md", "include/cube/template_search.hpp", "tests/user_regression_tests.cpp",
                          "src/app/mode_choice.hpp", "src/app/ui_localization.hpp", "src/app/theme_toggle.hpp",
                          "src/app/formula_window.cpp", "src/app/result_row.hpp", "src/app/main.cpp",
                          "assets/rubik.ico", "src/app/app.rc.in", "tests/pattern_performance_tests.cpp",

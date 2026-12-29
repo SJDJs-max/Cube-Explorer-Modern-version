@@ -76,7 +76,7 @@ inline void validateWorkspaceFormula(ResultData &d, bool legacy) {
             if (d.target.center_ori[i] < 0) masked.center_ori[i] = -1;
         if (d.start == masked) d.start = start;
     }
-    if (d.start != start) throw std::invalid_argument("文件公式起点与方向不一致");
+    if (d.start != start) throw std::invalid_argument(trText("文件公式起点与方向不一致", "The file's formula start does not match its direction"));
     PatternSolution solution{d.moves, d.turns, d.rotations, d.residualU, d.terminal};
     if (!legacy) {
         if (verify_pattern_solution(r, solution)) return;
@@ -97,5 +97,5 @@ inline void validateWorkspaceFormula(ResultData &d, bool legacy) {
                     }
                 }
     }
-    throw std::invalid_argument("文件公式未满足图案与求解方向的目标");
+    throw std::invalid_argument(trText("文件公式未满足图案与求解方向的目标", "The file's formula does not reach its goal"));
 }

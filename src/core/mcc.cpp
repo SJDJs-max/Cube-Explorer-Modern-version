@@ -780,8 +780,10 @@ double compute_mcc(std::span<const Move> moves, const MccParams& params, bool ig
     tests.push_back(run_test(slice(), -1, 0, 1.0 + params.add_regrip, params));
     tests.push_back(run_test(slice(), 1, 0, 1.0 + params.add_regrip, params));
 
-    // Guard against pathological sequences causing infinite regrip loops.
-    for (int iter = 0; iter < 512; ++iter) {
+    // Rotations and regrips restart the simulation at a later move, so a long
+    // sequence may need any number of restarts. Only give up when repeated
+    // regrips no longer advance.
+    for (int stalled = 0; stalled < 512;) {
         TestResult best = tests[0];
         for (std::size_t i = 1; i < tests.size(); ++i) {
             const auto& comp = tests[i];
@@ -799,6 +801,7 @@ double compute_mcc(std::span<const Move> moves, const MccParams& params, bool ig
                                   prev_type == 'Z' || prev_type == 'z');
 
         offset += static_cast<std::size_t>(best.stop_index);
+        stalled = best.stop_index > 0 ? 0 : stalled + 1;
         const auto next_slice = slice();
         tests.clear();
         for (int lw = -1; lw < 2; ++lw) {
@@ -826,7 +829,7 @@ double compute_mcc(std::span<const Move> moves, const MccParams& params, bool ig
         }
         if (tests.empty()) break;
     }
-    return 0.0;
+    return -1.0;
 }
 
 } // namespace cube

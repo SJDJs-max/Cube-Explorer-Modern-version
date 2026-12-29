@@ -59,7 +59,6 @@ FormulaWindow::FormulaWindow(PatternState input, bool generate, std::function<vo
     setWindowFlags(Qt::Window | Qt::WindowTitleHint | Qt::WindowSystemMenuHint |
                    Qt::WindowMinimizeButtonHint | Qt::WindowMaximizeButtonHint | Qt::WindowCloseButtonHint);
     setWindowModality(Qt::NonModal);
-    setWindowTitle(generate ? "公式窗口 · 生成当前情况" : "公式窗口 · 求解当前情况");
     resize(550, 670);
     setMinimumSize(qRound(610 * .75), qRound(740 * .75));
     auto *outer = new QVBoxLayout(this);
@@ -87,9 +86,9 @@ FormulaWindow::FormulaWindow(PatternState input, bool generate, std::function<vo
             connect(copyOne, &QAction::triggered, this, [this, formula] {
                 if (auto *cb = QGuiApplication::clipboard())
                     cb->setText(formula);
-                const QString msg = trUi("✓ 已复制到剪贴板", "✓ Copied to clipboard");
-                showCopyToast(msg);
-                setStatus(formula.isEmpty() ? msg : msg + "：" + formula);
+                const auto msg = UiText("✓ 已复制到剪贴板", "✓ Copied to clipboard");
+                showCopyToast(msg.text());
+                setStatus(formula.isEmpty() ? msg : msg + UiText("：", ": ") + formula);
             });
             auto *addOne = new QAction(trUi("仅添加此条到主窗口", "Add Only This to Main Window"), menu.get());
             addOne->setObjectName("formulaAddOne");
@@ -104,8 +103,8 @@ FormulaWindow::FormulaWindow(PatternState input, bool generate, std::function<vo
             const QString t = act->text();
             if (t.contains("复制") || t.contains("Copy")) {
                 connect(act, &QAction::triggered, this, [this] {
-                    const QString msg = trUi("✓ 已复制到剪贴板", "✓ Copied to clipboard");
-                    showCopyToast(msg);
+                    const auto msg = UiText("✓ 已复制到剪贴板", "✓ Copied to clipboard");
+                    showCopyToast(msg.text());
                     setStatus(msg);
                 });
             }
@@ -680,7 +679,7 @@ void FormulaWindow::rebuildOutput() {
 
     QStringList lines;
     if (!preambleText_.isEmpty())
-        lines << preambleText_ << "";
+        lines << preambleText_.text() << "";
     const auto order = displayOrder();
     const int mode = mccSort_ ? mccSort_->currentIndex() : 0;
     const bool capDuringSearch = busy_ && mode != 0 && order.size() > 1000;
@@ -703,7 +702,7 @@ void FormulaWindow::rebuildOutput() {
                      .arg(order.size());
     }
     if (!epilogueText_.isEmpty())
-        lines << "" << epilogueText_;
+        lines << "" << epilogueText_.text();
     hoveredBlock_ = -1;
     output_->setExtraSelections({});
     output_->setPlainText(lines.join('\n'));
@@ -785,6 +784,11 @@ void FormulaWindow::setPreRotationMode(PatternPreRotation mode) {
     preRotation_->setCurrentIndex(idx);
 }
 
+void FormulaWindow::setStartNote(UiText note) {
+    startNote_ = std::move(note);
+    retranslateUi();
+}
+
 void FormulaWindow::setPreRotateY(bool enabled) {
     setPreRotationMode(enabled ? PatternPreRotation::YOnly : PatternPreRotation::None);
 }
@@ -818,7 +822,8 @@ void FormulaWindow::retranslateUi() {
                              : trUi("公式窗口 · 求解当前情况", "Formula Window · Solve"));
     output_->setPlaceholderText(
         trUi("尚未开始搜索。选择允许使用的转动，然后点击“开始搜索”（双击结果行可快速复制公式）。",
-             "Ready to search. Select allowed moves and click \"Start Search\" (double-click a result line to copy)."));
+             "Ready to search. Select allowed moves and click \"Start Search\" (double-click a result line to copy).") +
+        (startNote_.isEmpty() ? QString{} : "\n\n" + startNote_.text()));
     moveGroup_->setTitle(trUi("允许使用的转动", "Allowed Moves"));
     moveGroup_->setToolTip(trUi("右键单个转动可禁用单角度（如禁 F2）或设置出现次数上限",
                                 "Right-click any move to disable specific angles (e.g. F2) or set max uses"));
@@ -904,6 +909,8 @@ void FormulaWindow::retranslateUi() {
         preRotation_->setToolTip(tip);
         preRotLabel_->setToolTip(tip);
     }
+    translateOutput();
+    updateStatusLine();
     updateButtonIcons();
 }
 
@@ -954,6 +961,7 @@ void FormulaWindow::clearResults() {
     if (busy_)
         return;
     results_.clear();
+    log_.clear();
     bestMcc_ = std::numeric_limits<double>::infinity();
     hoveredBlock_ = -1;
     output_->setExtraSelections({});
@@ -1002,10 +1010,10 @@ void FormulaWindow::stopSearch() {
     worker_.request_stop();
     start_->setText(trUi("停止中…", "Stopping…"));
     start_->setEnabled(false);
-    setStatus(trUi("正在停止搜索，等待当前任务退出…", "Stopping search, waiting for worker…"));
+    setStatus({"正在停止搜索，等待当前任务退出…", "Stopping search, waiting for worker…"});
 }
 
-void FormulaWindow::setStatus(QString message) {
+void FormulaWindow::setStatus(UiText message) {
     statusText_ = std::move(message);
     updateStatusLine();
 }
@@ -1025,7 +1033,7 @@ QString trimmedStatus(QString text, bool firstLineOnly) {
 QString FormulaWindow::statusLineText() const {
     // Compact: state · N results · depth · elapsed · best MCC.
     QStringList parts;
-    if (const auto state = trimmedStatus(statusText_, true); !state.isEmpty())
+    if (const auto state = trimmedStatus(statusText_.text(), true); !state.isEmpty())
         parts << state;
     parts << trUi("%1 条", "%1 found").arg(results_.size());
     if (progressDepth_ >= 0) {
@@ -1038,9 +1046,9 @@ QString FormulaWindow::statusLineText() const {
 }
 
 QString FormulaWindow::statusLineFullText() const {
-    QString header = trimmedStatus(statusText_, false);
+    QString header = trimmedStatus(statusText_.text(), false);
     if (!statisticsText_.isEmpty())
-        header += (header.isEmpty() ? "" : " · ") + statisticsText_;
+        header += (header.isEmpty() ? "" : " · ") + statisticsText_.text();
     header += (header.isEmpty() ? "" : " · ") + trUi("已验证 %1 条", "%1 verified").arg(results_.size());
     if (std::isfinite(bestMcc_))
         header += trUi(" · 最佳 MCC %1", " · best MCC %1").arg(bestMcc_, 0, 'f', 1);
@@ -1065,8 +1073,8 @@ void FormulaWindow::copyAllFormulas() {
         lines << qstr(format_moves(results_[idx].moves));
     if (auto *cb = QGuiApplication::clipboard())
         cb->setText(lines.join('\n'));
-    const QString msg = trUi("✓ 已复制 %1 条公式", "✓ Copied %1 formula(s)").arg(lines.size());
-    showCopyToast(msg);
+    const auto msg = UiText("✓ 已复制 %1 条公式", "✓ Copied %1 formula(s)").arg(lines.size());
+    showCopyToast(msg.text());
     setStatus(msg);
 }
 
@@ -1111,10 +1119,34 @@ void FormulaWindow::updateModuloFaceHint() {
     modU_->setIconSize(QSize(px, px));
 }
 
-void FormulaWindow::appendMessage(const QString &message) {
+// Rewrites the messages in the output after a change of language. Result
+// lines carry their index; every other line comes from a logged message.
+void FormulaWindow::translateOutput() {
+    if (mccSort_ && mccSort_->currentIndex() != 0 && !results_.empty()) {
+        rebuildOutput();
+        return;
+    }
+    QHash<QString, QString> lines;
+    for (const auto &message : log_) {
+        const auto zh = message.zh.split('\n'), en = message.en.split('\n');
+        for (qsizetype i = 0; i < std::min(zh.size(), en.size()); ++i)
+            uiEnglish() ? lines.insert(zh[i], en[i]) : lines.insert(en[i], zh[i]);
+    }
+    for (auto block = output_->document()->begin(); block.isValid(); block = block.next()) {
+        const auto found = lines.constFind(block.text());
+        if (block.userState() >= 0 || found == lines.constEnd() || block.text().isEmpty())
+            continue;
+        QTextCursor cursor(block);
+        cursor.movePosition(QTextCursor::EndOfBlock, QTextCursor::KeepAnchor);
+        cursor.insertText(*found);
+    }
+}
+
+void FormulaWindow::appendMessage(const UiText &message) {
+    log_.push_back(message);
     if (!output_->document()->isEmpty() && !output_->document()->lastBlock().text().isEmpty())
         output_->appendPlainText({});
-    output_->appendPlainText(message);
+    output_->appendPlainText(message.text());
     output_->appendPlainText({});
 }
 
@@ -1146,7 +1178,7 @@ bool FormulaWindow::postAndWait(std::uint64_t generation, std::stop_token stop,
     return delivered;
 }
 
-void FormulaWindow::finish(std::uint64_t generation, QString message, std::optional<PatternReport> report) {
+void FormulaWindow::finish(std::uint64_t generation, UiText message, std::optional<PatternReport> report) {
     post(generation, [this, message = std::move(message), report = std::move(report)] {
         if (worker_.joinable())
             worker_.join();
@@ -1214,7 +1246,7 @@ PatternRequest FormulaWindow::request() const {
                            : preIdx == 2 ? PatternPreRotation::All24
                                          : PatternPreRotation::None;
     request.pre_rotate_y = (request.pre_rotation == PatternPreRotation::YOnly);
-    request.require_d_on_d = (request.pre_rotation != PatternPreRotation::None);
+    request.require_d_on_d = keepBottom_ || request.pre_rotation != PatternPreRotation::None;
     request.heuristic = heuristic_->currentIndex() == 0   ? PatternHeuristic::Standard
                         : heuristic_->currentIndex() == 1 ? PatternHeuristic::Strong
                                                           : PatternHeuristic::None;
@@ -1225,7 +1257,8 @@ void FormulaWindow::startSearch() {
     if (busy_)
         return;
     if (maximum_->value() >= 0 && minimum_->value() > maximum_->value()) {
-        QMessageBox::warning(this, "搜索设置", "最少步数不能大于最多步数。");
+        QMessageBox::warning(this, trUi("搜索设置", "Search Settings"),
+                             trUi("最少步数不能大于最多步数。", "The minimum length exceeds the maximum length."));
         return;
     }
     auto request = this->request();
@@ -1240,18 +1273,23 @@ void FormulaWindow::startSearch() {
     epilogueText_.clear();
     // Match the original accelerator/start preamble without naming a PDB that
     // this implementation does not use. A zero-turn request skips all tables.
-    const QString accelerator = request.heuristic == PatternHeuristic::None || request.max_turns == 0
-                                    ? "不使用加速表。"
-                                : request.heuristic == PatternHeuristic::Strong ? "使用加速表（强化底层）。"
-                                                                                : "使用加速表。";
-    preambleText_ = accelerator + "\n计算开始…";
+    const auto accelerator =
+        request.heuristic == PatternHeuristic::None || request.max_turns == 0
+            ? UiText("不使用加速表。", "No accelerator tables used.")
+        : request.heuristic == PatternHeuristic::Strong
+            ? UiText("使用加速表（强化底层）。", "Accelerator tables used (stronger lower layers).")
+            : UiText("使用加速表。", "Accelerator tables used.");
+    preambleText_ = accelerator + UiText("\n计算开始…", "\nComputation started…");
+    if (!startNote_.isEmpty())
+        preambleText_ = startNote_ + UiText("\n", "\n") + preambleText_;
     appendMessage(preambleText_);
-    setStatus(generate_ ? "生成方向：正在准备搜索…" : "求解方向：正在准备搜索…");
+    setStatus(generate_ ? UiText("生成方向：正在准备搜索…", "Generate: preparing search…")
+                        : UiText("求解方向：正在准备搜索…", "Solve: preparing search…"));
     const auto generation = ++generation_;
     const auto noResults = request.min_turns > 0 || request.max_turns >= 0
-        ? trUi("在指定步数范围内未找到符合条件的公式。", "No matching formula within the specified turn range.")
-        : generate_ ? trUi("当前限制下无法生成该图案。", "Cannot generate this pattern under the current restrictions.")
-                    : trUi("当前限制下无法求解，请检查允许的转动或预旋转设置。",
+        ? UiText("在指定步数范围内未找到符合条件的公式。", "No matching formula within the specified turn range.")
+        : generate_ ? UiText("当前限制下无法生成该图案。", "Cannot generate this pattern under the current restrictions.")
+                    : UiText("当前限制下无法求解，请检查允许的转动或预旋转设置。",
                            "No solution under the current restrictions. Check allowed moves or pre-rotation settings.");
     worker_ = std::jthread([this, request, generation, noResults](std::stop_token stop) mutable {
         std::vector<ResultData> pending;
@@ -1292,32 +1330,34 @@ void FormulaWindow::startSearch() {
                         if (progress.depth_started) {
                             if (mccSort_ && mccSort_->currentIndex() != 0 && !results_.empty())
                                 rebuildOutput();
-                            appendMessage(QString("正在搜索深度 %1").arg(progress.depth));
+                            appendMessage(UiText("正在搜索深度 %1", "Searching depth %1").arg(progress.depth));
                         }
                         progressDepth_ = progress.depth;
                         progressSeconds_ = progress.elapsed.count() / 1000.0;
-                        statisticsText_ = QString("%1 步 · %2 个节点 · %3 秒")
+                        statisticsText_ = UiText("%1 步 · %2 个节点 · %3 秒", "%1 moves · %2 nodes · %3 s")
                                               .arg(progress.depth)
                                               .arg(progress.nodes)
                                               .arg(progress.elapsed.count() / 1000.0, 0, 'f', 1);
                         if (!stopping_)
-                            setStatus(progress.preparing ? "正在准备搜索…" : "正在枚举公式…");
+                            setStatus(progress.preparing ? UiText("正在准备搜索…", "Preparing search…")
+                                                         : UiText("正在枚举公式…", "Enumerating formulas…"));
                         else
                             updateStatusLine();
                     });
                 });
             flush();
-            finish(generation,
-                   (report.stop == PatternStop::Cancelled   ? "计算停止。"
-                    : report.exhausted() ? (report.results == 0 ? noResults : QStringLiteral("计算完成。"))
-                                                            : stopText(report.stop)) +
-                       (report.message.empty() ? QString{} : "\n" + friendlyError(report.message)),
-                   report);
+            auto summary = report.stop == PatternStop::Cancelled ? UiText("计算停止。", "Computation stopped.")
+                           : !report.exhausted()                 ? stopText(report.stop)
+                           : report.results == 0                 ? noResults
+                                                 : UiText("计算完成。", "Computation finished.");
+            if (!report.message.empty())
+                summary += UiText("\n", "\n") + errorText(report.message);
+            finish(generation, summary, report);
         } catch (const std::exception &error) {
             flush();
             finish(generation, stop.stop_requested()
-                                   ? "计算停止。"
-                                   : QString("搜索失败：%1").arg(friendlyError(error.what())));
+                                   ? UiText("计算停止。", "Computation stopped.")
+                                   : UiText("搜索失败：", "Search failed: ") + errorText(error.what()));
         }
     });
 }
@@ -1401,11 +1441,11 @@ bool FormulaWindow::eventFilter(QObject *watched, QEvent *event) {
                 QTextCursor selCursor(cursor.block());
                 selCursor.movePosition(QTextCursor::EndOfBlock, QTextCursor::KeepAnchor);
                 output_->setTextCursor(selCursor);
-                const QString msg =
-                    formula.isEmpty() ? trUi("✓ 已复制到剪贴板（0 步空公式）", "✓ Copied to clipboard (0-move)")
-                                      : trUi("✓ 已复制到剪贴板", "✓ Copied to clipboard");
-                showCopyToast(msg);
-                setStatus(formula.isEmpty() ? msg : msg + "：" + formula);
+                const auto msg =
+                    formula.isEmpty() ? UiText("✓ 已复制到剪贴板（0 步空公式）", "✓ Copied to clipboard (0-move)")
+                                      : UiText("✓ 已复制到剪贴板", "✓ Copied to clipboard");
+                showCopyToast(msg.text());
+                setStatus(formula.isEmpty() ? msg : msg + UiText("：", ": ") + formula);
                 return true;
             }
         }

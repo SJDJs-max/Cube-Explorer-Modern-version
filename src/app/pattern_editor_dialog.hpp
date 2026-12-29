@@ -54,7 +54,9 @@ class PatternEditorDialog final : public QDialog {
     QPushButton *startBtn_ = nullptr;
     QPushButton *clearAllBtn_ = nullptr;
     QLabel *statusLabel_ = nullptr;
+    UiText statusText_;
 
+    void setStatus(UiText status);
     void paintCell(int tpl, int cell, std::uint8_t type);
     void refreshCells();
     void applyPreset(int index);

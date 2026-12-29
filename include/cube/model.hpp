@@ -82,6 +82,8 @@ void apply_in_place(CubeState& state, Move move);
 [[nodiscard]] Face logical_face(std::uint8_t frame, Face physical_face);
 [[nodiscard]] Face physical_face(std::uint8_t frame, Face logical_face);
 [[nodiscard]] std::uint8_t rotated_frame(std::uint8_t frame, Move rotation);
+// Shortest whole-cube rotations leading from one holding to another.
+[[nodiscard]] std::vector<Move> frame_rotations(std::uint8_t from, std::uint8_t to);
 
 // Independent physical simulator: geometry, not the cubie transition tables.
 // Facelets are URFDLB face-major, each viewed from outside, rows top to bottom.

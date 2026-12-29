@@ -11,11 +11,14 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QSaveFile>
 #include <QThreadPool>
 #include <QUuid>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <filesystem>
 #include <iostream>
 #include <map>
@@ -24,6 +27,10 @@
 #include <stdexcept>
 #include <stop_token>
 #include <thread>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 namespace {
 QString qs(std::string_view value) { return QString::fromUtf8(value.data(), static_cast<qsizetype>(value.size())); }
@@ -275,6 +282,8 @@ QJsonObject solution_json(const cube::PatternSolution& s) {
         {"residual_u",s.residual_u},{"verified",s.verified},{"optimality_proven",s.optimality_proven},{"terminal",pattern_json(s.terminal)},
         {"terminal_facelets",qs(cube::format_pattern_facelets(s.terminal))}};
 }
+// Solving starts from unknown center orientations, so they stay unknown (-1)
+// at the end; a generator starts from a solved cube, where they are known.
 QJsonObject ordinary_json(const Request& request,const cube::CubeState& input,const cube::TwoPhaseSolution& s) {
     auto moves=s.moves;
     cube::CubeState start=input,terminal=s.final_state;
@@ -287,7 +296,7 @@ QJsonObject ordinary_json(const Request& request,const cube::CubeState& input,co
     return {{"formula",qs(cube::format_moves(moves))},{"moves",tokens_json(moves)},{"actions",actions_json(moves)},
         {"turns",s.turn_count},{"rotations",0},{"metric","HTM"},{"residual_u",0},{"verified",true},
         {"solver_phase1_turns",s.phase1_count},{"solver_phase2_turns",s.phase2_count},{"search_axis",s.search_axis},
-        {"terminal",pattern_json(cube::pattern_from_cube(terminal,true))},{"terminal_facelets",qs(cube::format_facelets(cube::to_facelets(terminal)))}};
+        {"terminal",pattern_json(cube::pattern_from_cube(terminal,request.direction=="generate"))},{"terminal_facelets",qs(cube::format_facelets(cube::to_facelets(terminal)))}};
 }
 QJsonObject optimal_json(const Request& request,const cube::CubeState& input,const cube::OptimalResult& result) {
     const auto& s=result.solution;
@@ -301,7 +310,7 @@ QJsonObject optimal_json(const Request& request,const cube::CubeState& input,con
     }
     return {{"formula",qs(cube::format_moves(moves))},{"moves",tokens_json(moves)},{"actions",actions_json(moves)},
         {"turns",s.turn_count},{"rotations",0},{"metric","HTM"},{"residual_u",0},{"verified",true},
-        {"optimality_proven",result.optimality_proven},{"terminal",pattern_json(cube::pattern_from_cube(terminal,true))},
+        {"optimality_proven",result.optimality_proven},{"terminal",pattern_json(cube::pattern_from_cube(terminal,request.direction=="generate"))},
         {"terminal_facelets",qs(cube::format_facelets(cube::to_facelets(terminal)))}};
 }
 
@@ -315,12 +324,15 @@ struct Item {
 };
 struct Job {
     QString id,created=now();
+    QString persistence_error;
     std::vector<std::shared_ptr<Item>> items;
     std::vector<qint64> result_offsets;
     std::size_t next=0,active=0;
     int parallelism=1;
     bool cancelled=false;
     std::unique_ptr<QFile> result_file;
+    std::chrono::steady_clock::time_point next_snapshot{};
+    bool snapshot_due=false;
 };
 
 class Engine {
@@ -333,6 +345,9 @@ class Engine {
     int retention_days_=7;
     int pruned_job_files_=0;
     std::atomic<bool> closing_=false;
+    std::vector<std::shared_ptr<Job>> delayed_snapshots_;
+    std::condition_variable_any snapshot_changed_;
+    std::jthread snapshot_writer_; // Last member: stops before the rest goes.
     // Job ids are only addressable inside the engine session that created
     // them, so files left by earlier sessions are records, not live state.
     // Remove those untouched for longer than the retention period. A file
@@ -341,10 +356,19 @@ class Engine {
     void prune_old_jobs() {
         if(retention_days_<=0) return;
         const auto cutoff=QDateTime::currentDateTimeUtc().addDays(-retention_days_);
-        QDir jobs(workspace_+"/jobs");
+        const QDir jobs(workspace_+"/jobs");
+        // Only names this engine gives its jobs; a job's two files go together.
+        std::map<QString,QFileInfoList> files;
         for(const auto& entry:jobs.entryInfoList({"*.json","*.jsonl"},QDir::Files)) {
-            if(entry.lastModified().toUTC()>=cutoff) continue;
-            if(QFile::remove(entry.absoluteFilePath())) ++pruned_job_files_;
+            const auto id=entry.completeBaseName();
+            if(QUuid::fromString(id).toString(QUuid::WithoutBraces)==id) files[id].prepend(entry);
+        }
+        for(const auto& [id,job]:files) {
+            if(std::any_of(job.begin(),job.end(),[&](const QFileInfo& f){return f.lastModified().toUTC()>=cutoff;})) continue;
+            for(const auto& file:job) { // Results first: those of a live job cannot be removed.
+                if(!QFile::remove(file.absoluteFilePath())) break;
+                ++pruned_job_files_;
+            }
         }
     }
 public:
@@ -353,9 +377,13 @@ public:
         if(!QDir().mkpath(workspace_+"/jobs")) fail("Cannot create workspace jobs directory.");
         prune_old_jobs();
         pool_.setMaxThreadCount(std::clamp(static_cast<int>(std::thread::hardware_concurrency()),2,16));
+        snapshot_writer_=std::jthread([this](std::stop_token stop){write_delayed_snapshots(stop);});
     }
     ~Engine(){shutdown();}
     static bool terminal(const QString& state) { return state=="completed"||state=="cancelled"||state=="failed"||state=="invalid"; }
+    static bool finished_locked(const std::shared_ptr<Job>& job) {
+        return !job->active && std::ranges::all_of(job->items,[](const auto& item){return terminal(item->status);});
+    }
     QJsonObject status_locked(const std::shared_ptr<Job>& job) {
         QJsonArray items; int done=0;
         for(const auto& item:job->items) {
@@ -363,18 +391,77 @@ public:
             items.append(QJsonObject{{"item_id",item->id},{"state",item->status},{"stop_reason",item->stop_reason},
                 {"error",item->error},{"results",static_cast<qint64>(item->result_count)},{"progress",item->progress},{"summary",item->summary}});
         }
-        return {{"job_id",job->id},{"created",job->created},{"done",done==static_cast<int>(job->items.size())},
-            {"state",done==static_cast<int>(job->items.size())?"finished":job->cancelled?"cancelling":"running"},
+        const bool finished=done==static_cast<int>(job->items.size()) && !job->active;
+        return {{"job_id",job->id},{"created",job->created},{"done",finished},
+            {"persistence_error",job->persistence_error},
+            {"state",finished?"finished":job->cancelled?"cancelling":"running"},
             {"completed_items",done},{"total_items",static_cast<qint64>(job->items.size())},
             {"result_count",static_cast<qint64>(job->result_offsets.size())},{"items",items}};
     }
     void persist_locked(const std::shared_ptr<Job>& job) {
-        QFile file(workspace_+"/jobs/"+job->id+".json");
-        if(!file.open(QIODevice::WriteOnly|QIODevice::Truncate)) throw std::runtime_error("Cannot persist job status.");
+        QSaveFile file(workspace_+"/jobs/"+job->id+".json");
+        if(!file.open(QIODevice::WriteOnly)) throw std::runtime_error("Cannot persist job status.");
         auto o=status_locked(job); QJsonArray specifications;
+        o.remove("persistence_error");
         for(const auto& i:job->items) specifications.append(i->specification);
         o.insert("requests",specifications);
-        if(file.write(QJsonDocument(o).toJson(QJsonDocument::Indented))<0) throw std::runtime_error("Job status write failed.");
+        const auto bytes=QJsonDocument(o).toJson(QJsonDocument::Indented);
+        if(file.write(bytes)!=bytes.size() || !file.commit()) throw std::runtime_error("Job status write failed.");
+        job->persistence_error.clear();
+        job->snapshot_due=false;
+    }
+    void update_snapshot_locked(const std::shared_ptr<Job>& job) {
+        // A failed snapshot must not undo an accepted cancellation or hide
+        // already published JSONL rows. Expose the error until a retry succeeds.
+        try {persist_locked(job);} catch(const std::exception& e){
+            if(job->persistence_error.isEmpty()) std::cerr<<"Job persistence: "<<e.what()<<'\n';
+            job->persistence_error=QString::fromUtf8(e.what());
+            job->next_snapshot=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+            delay_snapshot_locked(job);
+        }
+    }
+    void delay_snapshot_locked(const std::shared_ptr<Job>& job) {
+        if(job->snapshot_due) return;
+        job->snapshot_due=true;
+        delayed_snapshots_.push_back(job);
+        snapshot_changed_.notify_one();
+    }
+    void update_progress_snapshot_locked(const std::shared_ptr<Job>& job) {
+        // Every snapshot rewrites the whole batch. Space the intermediate ones
+        // out, so that a large batch does not spend its time saving itself.
+        const auto start=std::chrono::steady_clock::now();
+        if(start<job->next_snapshot&&!finished_locked(job)) {delay_snapshot_locked(job);return;}
+        update_snapshot_locked(job);
+        if(!job->persistence_error.isEmpty()) return;
+        const auto end=std::chrono::steady_clock::now();
+        job->next_snapshot=end+std::max<std::chrono::steady_clock::duration>(std::chrono::milliseconds(200),20*(end-start));
+    }
+    // Saves a skipped or failed snapshot once its interval is over, so the file
+    // does not stay behind while the next item runs for a long time.
+    void write_delayed_snapshots(std::stop_token stop) {
+        std::unique_lock lock(mutex_);
+        while(!stop.stop_requested()) {
+            if(!snapshot_changed_.wait(lock,stop,[this]{return !delayed_snapshots_.empty();})) return;
+            const auto due=(*std::ranges::min_element(delayed_snapshots_,{},&Job::next_snapshot))->next_snapshot;
+            snapshot_changed_.wait_until(lock,stop,due,[]{return false;});
+            const auto time=std::chrono::steady_clock::now();
+            std::vector<std::shared_ptr<Job>> ready;
+            std::erase_if(delayed_snapshots_,[&](const auto& job){
+                if(job->snapshot_due&&time<job->next_snapshot) return false;
+                if(job->snapshot_due) ready.push_back(job);
+                return true;
+            });
+            for(const auto& job:ready) if(job->snapshot_due) {
+                job->snapshot_due=false;
+                update_progress_snapshot_locked(job);
+            }
+        }
+    }
+    void finish_locked(const std::shared_ptr<Job>& job) {
+        // All publishers have returned. Paging reopens the file by name.
+        if(job->active || job->next<job->items.size()) return;
+        job->result_file->close();
+        for(const auto& item:job->items) item->request.reset();
     }
     void publish(const std::shared_ptr<Job>& job,const std::shared_ptr<Item>& item,QJsonObject solution) {
         std::lock_guard lock(mutex_);
@@ -530,15 +617,17 @@ public:
             item->stop_reason=item->status; item->error=QString::fromUtf8(e.what());
         }
         std::lock_guard lock(mutex_);
+        item->request.reset();
         --job->active; launch_locked(job);
-        try {persist_locked(job);} catch(const std::exception& e){std::cerr<<"Job persistence: "<<e.what()<<'\n';}
+        finish_locked(job);
+        update_progress_snapshot_locked(job);
     }
     std::shared_ptr<Job> find_locked(const QString& id) {
         const auto it=jobs_.find(id); if(it==jobs_.end()) fail("Unknown job_id in this engine session.");
         return it->second;
     }
     QJsonObject capabilities() {
-        return {{"name","Cube Explorer Modern"},{"version","0.3.1"},{"transport","json-lines"},{"protocol_version",1},
+        return {{"name","Cube Explorer Modern"},{"version",CUBE_VERSION},{"transport","json-lines"},{"protocol_version",1},
             {"modes",QJsonArray{"two_phase","optimal","formula","template"}},{"move_symbols",qs(cube::move_names)},
             {"formula_rotation_cost",0},{"formula_turn_cost",1},{"logical_u_anchor","input centers"},
             {"input_formats",QJsonArray{"scramble","URFDLB facelets (? unknown, lowercase identity-only, @ orientation-only)","pattern arrays"}},
@@ -601,11 +690,17 @@ public:
             auto job=std::make_shared<Job>(); job->id=QUuid::createUuid().toString(QUuid::WithoutBraces);
             job->parallelism=static_cast<int>(number(command,"parallelism",std::min(4,pool_.maxThreadCount()),1,16));
             QJsonArray ids; std::map<QString,bool> seen;
+            // An unnamed item takes its position as id, unless a named item
+            // already uses that text.
+            std::map<QString,bool> named;
+            for(const auto& input:inputs) named[input.toObject().value("id").toString()]=true;
             for(qsizetype n=0;n<inputs.size();++n) {
                 auto item=std::make_shared<Item>();
                 item->specification=inputs[n].toObject();
                 item->id=item->specification.value("id").isString()?item->specification.value("id").toString():QString::number(n);
                 if(item->id.isEmpty())item->id=QString::number(n);
+                if(item->specification.value("id").toString().isEmpty())
+                    while(named.contains(item->id))item->id="item-"+item->id;
                 if(seen.contains(item->id))fail("Duplicate item id in batch: "+item->id);
                 seen[item->id]=true; ids.append(item->id);
                 try {
@@ -616,8 +711,14 @@ public:
             }
             job->result_file=std::make_unique<QFile>(workspace_+"/jobs/"+job->id+".jsonl");
             if(!job->result_file->open(QIODevice::WriteOnly|QIODevice::Append))fail("Cannot create job results file.");
-            std::lock_guard lock(mutex_); jobs_[job->id]=job;
-            persist_locked(job);launch_locked(job);
+            std::lock_guard lock(mutex_);
+            try {persist_locked(job);} catch(...) {
+                job->result_file->remove(); // The rejected batch leaves no orphan.
+                throw;
+            }
+            jobs_[job->id]=job;
+            launch_locked(job);
+            finish_locked(job);
             return {{"job_id",job->id},{"item_ids",ids},{"parallelism",job->parallelism},{"accepted",true}};
         }
         if(op=="status") {
@@ -629,32 +730,41 @@ public:
             std::lock_guard lock(mutex_);const auto job=find_locked(string(command,"job_id"));
             const auto available=static_cast<qsizetype>(job->result_offsets.size());
             if(cursor>available)fail("cursor exceeds available results.");
-            QJsonArray page; const auto end=std::min(available,cursor+limit);
+            QJsonArray page; auto end=std::min(available,cursor+limit);
             QFile reader(job->result_file->fileName());
             if(!reader.open(QIODevice::ReadOnly)) throw std::runtime_error("Cannot read persisted results.");
+            // Clients cap a response line (16 MiB in the MCP bridge). Shorten
+            // the page before that, always returning at least one row.
+            constexpr qint64 page_bytes=4*1024*1024;
+            qint64 used=0;
             for(qsizetype i=cursor;i<end;++i) {
                 if(!reader.seek(job->result_offsets[static_cast<std::size_t>(i)])) throw std::runtime_error("Cannot seek persisted result.");
                 QJsonParseError error;
-                const auto record=QJsonDocument::fromJson(reader.readLine(),&error);
+                const auto line=reader.readLine();
+                if(!page.isEmpty()&&used+line.size()>page_bytes) {end=i;break;}
+                used+=line.size();
+                const auto record=QJsonDocument::fromJson(line,&error);
                 if(error.error!=QJsonParseError::NoError||!record.isObject()) throw std::runtime_error("Persisted result is incomplete or corrupted.");
                 page.append(record.object());
             }
             return {{"job_id",job->id},{"results",page},{"next_cursor",end},{"available",available},
-                {"done",status_locked(job).value("done")},{"has_more",end<available},
+                {"done",finished_locked(job)},{"has_more",end<available},
                 {"result_file",job->result_file->fileName()}};
         }
         if(op=="cancel") {
             std::lock_guard lock(mutex_);const auto job=find_locked(string(command,"job_id"));
             const auto wanted=string(command,"item_id"); bool found=wanted.isEmpty();
+            // Omitting item_id cancels the batch. An empty id names no item.
+            if(wanted.isEmpty()&&command.contains("item_id"))fail("item_id must not be empty.");
             if(wanted.isEmpty())job->cancelled=true;
             for(const auto& item:job->items)if(wanted.isEmpty()||item->id==wanted) {
                 found=true;item->cancellation.request_stop();
-                if(item->status=="queued"){item->status="cancelled";item->stop_reason="cancelled";}
+                if(item->status=="queued"){item->status="cancelled";item->stop_reason="cancelled";item->request.reset();}
                 else if(!terminal(item->status))item->status="cancelling";
             }
             if(!found)fail("Unknown item_id.");
-            persist_locked(job);
-            return {{"job_id",job->id},{"cancel_requested",true},{"done",status_locked(job).value("done")}};
+            update_snapshot_locked(job);
+            return {{"job_id",job->id},{"cancel_requested",true},{"done",finished_locked(job)}};
         }
         if(op=="shutdown") {shutdown();return {{"stopped",true}};}
         fail("Unknown op: "+op);
@@ -673,7 +783,10 @@ public:
         }
         pool_.waitForDone();
         std::lock_guard lock(mutex_);
-        for(const auto& [id,job]:jobs_) { (void)id;try{persist_locked(job);}catch(...){} }
+        for(const auto& [id,job]:jobs_) {
+            (void)id;
+            if(!job->persistence_error.isEmpty()) update_snapshot_locked(job);
+        }
     }
 };
 }
@@ -700,6 +813,10 @@ int main(int argc,char** argv) {
     }
     try {
         Engine engine(workspace,tables,retentionDays);
+#ifdef _WIN32
+        // Text mode takes a stray 0x1A byte for the end of the session.
+        _setmode(_fileno(stdin),_O_BINARY);
+#endif
         std::string line;
         while(std::getline(std::cin,line)) {
             QJsonValue id;QJsonObject response;bool stop=false;

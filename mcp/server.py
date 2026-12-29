@@ -16,6 +16,9 @@ from pydantic import Field
 from engine_bridge import EngineBridge, EngineUnavailable
 from schemas import EngineResponse, SearchSpec, TemplateSearchSpec
 
+# Product version; keep equal to project(VERSION) in CMakeLists.txt.
+VERSION = "0.3.2"
+
 ToolResult = Annotated[CallToolResult, EngineResponse]
 
 
@@ -28,7 +31,7 @@ def create_server(bridge: EngineBridge) -> MCPServer:
             await bridge.close()
 
     server = MCPServer(
-        "Cube Explorer", version="0.3.1", lifespan=lifespan, log_level="WARNING",
+        "Cube Explorer", version=VERSION, lifespan=lifespan, log_level="WARNING",
         instructions=(
             "All formulas and turn counts are produced and independently verified by the local C++ engine. "
             "First call get_capabilities. Submit batches with submit_solve; it returns a job immediately. "

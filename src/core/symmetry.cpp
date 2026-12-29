@@ -126,6 +126,10 @@ int check_sym(int s) {
 
 } // namespace
 
+const CubieState &symmetry_cubie(int sym_index) {
+    return tables().syms[check_sym(sym_index)];
+}
+
 CubieState conjugate_cubie(const CubieState &state, int sym_index) noexcept {
     const int s = (sym_index >= 0 && sym_index < kSymmetryCount) ? sym_index : 0;
     const auto &t = tables();
@@ -143,17 +147,54 @@ std::vector<Move> conjugate_moves(std::span<const Move> moves, std::uint8_t fram
     const auto &t = tables();
     std::vector<Move> out;
     out.reserve(moves.size());
+    // Every action is a turn seen from some face: wide turns from their own,
+    // slices like L, D and F, whole-cube rotations like R, U and F.
+    constexpr std::string_view faces = "URFDLB", wide = "urfdlb";
+    const auto turned = [&](Face face, std::uint8_t power) {
+        const int logical = static_cast<int>(logical_face(frame, face)) * 3 + (power - 1);
+        const int mapped = t.move_conj[s][logical];
+        return std::pair{static_cast<int>(physical_face(frame, static_cast<Face>(mapped / 3))),
+                         static_cast<std::uint8_t>(mapped % 3 + 1)};
+    };
     for (const auto m : moves) {
-        const auto pos = face_names.find(m.symbol);
-        if (pos == std::string_view::npos || m.power < 1 || m.power > 3)
-            throw std::invalid_argument("conjugate_moves supports only 18 outer-face moves");
-        const Face logical = logical_face(frame, static_cast<Face>(pos));
-        const int logical_idx = static_cast<int>(logical) * 3 + (m.power - 1);
-        const int mapped_logical = t.move_conj[s][logical_idx];
-        const Face mapped_physical = physical_face(frame, static_cast<Face>(mapped_logical / 3));
-        out.push_back({face_names[static_cast<int>(mapped_physical)],
-                       static_cast<std::uint8_t>(mapped_logical % 3 + 1)});
+        (void)move_index(m); // validates the token
+        if (const auto pos = faces.find(m.symbol); pos != std::string_view::npos) {
+            const auto [face, power] = turned(static_cast<Face>(pos), m.power);
+            out.push_back({faces[face], power});
+        } else if (const auto lower = wide.find(m.symbol); lower != std::string_view::npos) {
+            const auto [face, power] = turned(static_cast<Face>(lower), m.power);
+            out.push_back({wide[face], power});
+        } else {
+            // Named by axis (UD, RL, FB); `reference` is the face they follow.
+            const std::string_view names = m.is_slice() ? "EMS" : "yxz";
+            const std::array<Face, 3> reference = m.is_slice() ? std::array{Face::D, Face::L, Face::F}
+                                                               : std::array{Face::U, Face::R, Face::F};
+            auto [face, power] = turned(reference[names.find(m.symbol)], m.power);
+            const int axis = face % 3;
+            if (static_cast<int>(reference[axis]) != face) power = static_cast<std::uint8_t>(4 - power);
+            out.push_back({names[axis], power});
+        }
     }
+    return out;
+}
+
+CubeState conjugate_cube(const CubeState &state, int sym_index) noexcept {
+    auto out = state;
+    out.cubies = conjugate_cubie(state.cubies, sym_index);
+    for (int f = 0; f < 6; ++f) {
+        // A reflection turns clockwise twists into counterclockwise ones.
+        const int image = conjugate_outer_move(f * 3, sym_index);
+        const int twist = state.center_ori[f];
+        out.center_ori[image / 3] = static_cast<std::uint8_t>(image % 3 == 0 ? twist : (4 - twist) % 4);
+    }
+    return out;
+}
+
+CubeState inverse_cube(const CubeState &state) noexcept {
+    auto out = state;
+    out.cubies = inverse(state.cubies);
+    for (auto &twist : out.center_ori)
+        twist = static_cast<std::uint8_t>((4 - twist) % 4);
     return out;
 }
 
@@ -194,6 +235,31 @@ std::array<std::uint8_t, 40> canonical_isomorphism_key(const CubieState &state,
                 best = candidate;
         }
     }
+    return best;
+}
+
+std::array<std::uint8_t, 46> isomorphism_key(const CubeState &state, bool centers, bool include_inverse) noexcept {
+    std::array<std::uint8_t, 46> best{};
+    if (!centers) {
+        const auto key = canonical_isomorphism_key(state.cubies, include_inverse);
+        std::copy(key.begin(), key.end(), best.begin());
+        best[40] = 4; // never equal to a cube whose centers count
+        return best;
+    }
+    best.fill(255);
+    const auto consider = [&](const CubeState &c) {
+        for (int s = 0; s < kSymmetryCount; ++s) {
+            const auto image = conjugate_cube(c, s);
+            std::array<std::uint8_t, 46> key{};
+            const auto cubies = serialize_cubie(image.cubies);
+            std::copy(image.center_ori.begin(), image.center_ori.end(),
+                      std::copy(cubies.begin(), cubies.end(), key.begin()));
+            best = std::min(best, key);
+        }
+    };
+    consider(state);
+    if (include_inverse)
+        consider(inverse_cube(state));
     return best;
 }
 

@@ -157,6 +157,44 @@ std::set<std::string> searched(PatternRequest r, const std::string& text, const 
 }
 
 void roundtrip_and_validation() {
+    {
+        PatternState p;
+        p.co = {3,3,3,3,6,6,6,6};
+        require(!validate_pattern(p), "Eight U/R corner markers compete for only six pieces");
+        p.co.fill(-1);
+        p.eo = {2,2,2,2,4,4,4,4,-1,-1,-1,-1};
+        require(!validate_pattern(p), "Eight U/R edge markers compete for only seven pieces");
+        p = pattern_from_cube(CubeState{});
+        p.cp[0] = -1;
+        p.co[0] = marker_value(1, 0, 3);
+        require(!validate_pattern(p), "Forced URF orientation violates the twist sum");
+        p.co[0] = marker_value(1, 1, 3);
+        require(bool(validate_pattern(p)), "Correct forced URF sticker was rejected");
+    }
+    // Start from real states and remove constraints. Each such mask has at
+    // least one completion, even when both kinds of marker and arrows mix.
+    std::mt19937 masks(603);
+    CubeState witness;
+    for (int round = 0; round < 512; ++round) {
+        witness = cube::apply(witness, move_from_index(masks() % 54));
+        auto p = pattern_from_cube(witness, true);
+        auto hide = [&](auto& ids, auto& ori, const auto& stickers, int base) {
+            for (std::size_t i = 0; i < ids.size(); ++i) {
+                const int j = masks() % base;
+                const int color = stickers[ids[i]][j] / 9;
+                switch (masks() % 6) {
+                case 0: break;
+                case 1: ori[i] = -1; break;
+                case 2: ids[i] = -1; break;
+                case 3: ids[i] = ori[i] = -1; break;
+                default: ids[i] = -1; ori[i] = marker_value(color, (j + ori[i]) % base, base);
+                }
+            }
+        };
+        hide(p.cp, p.co, corner_facelets, 3);
+        hide(p.ep, p.eo, edge_facelets, 2);
+        require(bool(validate_pattern(p)), "Rejected a partial pattern with a known legal completion");
+    }
     // One colored marker per cubie in every holding frame.
     for (int frame = 0; frame < 24; ++frame) {
         CubeState cube = cube::apply(CubeState{}, parse_moves("R U F' L2 D B'"));

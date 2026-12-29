@@ -82,6 +82,11 @@ int main() {
         expect_eq(compute_mcc(parse_moves("d U R U' R'"), MccParams{}, true),
                   compute_mcc(parse_moves("d R U' R'"), MccParams{}, false), "d U pre-AUF");
 
+        // Every y restarts the simulation. The score must stay linear however
+        // many restarts a long input needs.
+        for (int n : {0, 1, 511, 512, 513, 2000})
+            expect_eq(compute_mcc(std::vector<Move>(n, Move{'y', 1})), n * 3.5, "repeated y " + std::to_string(n));
+
         std::cout << "PASS mcc tests: " << checks << " checks matched algSpeed.js 100%.\n";
         return 0;
     } catch (const std::exception& e) {

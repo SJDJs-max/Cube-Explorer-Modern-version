@@ -243,9 +243,15 @@ void PatternEditorDialog::retranslateUi() {
     maxResultsSpin_->setSpecialValueText(trUi("不限", "Unlimited"));
     clearAllBtn_->setText(trUi("全部清空", "Clear All"));
     startBtn_->setText(busy_ ? trUi("停止搜索", "Stop Search") : trUi("开始搜索", "Start Search"));
-    if (!busy_ && statusLabel_->text().isEmpty())
-        statusLabel_->setText(trUi("左键绘制抽象类型，右键设为灰（类型 6）。全灰模板表示未启用。",
-                                   "Left-click to paint type, right-click for gray. All-gray templates are unused."));
+    if (!busy_ && statusText_.isEmpty())
+        statusText_ = UiText("左键绘制抽象类型，右键设为灰（类型 6）。全灰模板表示未启用。",
+                                   "Left-click to paint type, right-click for gray. All-gray templates are unused.");
+    statusLabel_->setText(statusText_.text());
+}
+
+void PatternEditorDialog::setStatus(UiText status) {
+    statusText_ = std::move(status);
+    statusLabel_->setText(statusText_.text());
 }
 
 void PatternEditorDialog::updatePaletteStyles() {
@@ -348,7 +354,7 @@ void PatternEditorDialog::stopSearch() {
     if (!busy_)
         return;
     stopSource_.request_stop();
-    statusLabel_->setText(trUi("正在停止搜索…", "Stopping search…"));
+    setStatus(UiText("正在停止搜索…", "Stopping search…"));
 }
 
 void PatternEditorDialog::startSearch() {
@@ -372,7 +378,7 @@ void PatternEditorDialog::startSearch() {
     const auto token = stopSource_.get_token();
     const auto gen = ++generation_;
     setBusy(true);
-    statusLabel_->setText(trUi("正在枚举图案…", "Searching patterns…"));
+    setStatus(UiText("正在枚举图案…", "Searching patterns…"));
 
     worker_ = std::jthread([this, req, userCap, skipIso, findGen, includeInv, token, gen]() {
         std::set<std::array<std::uint8_t, 40>> seenKeys;
@@ -403,8 +409,8 @@ void PatternEditorDialog::startSearch() {
                     this,
                     [this, gen, p, emitted] {
                         if (gen == generation_)
-                            statusLabel_->setText(
-                                trUi("已枚举 %1 个状态（访问 %2 节点 · %3 秒）",
+                            setStatus(
+                                UiText("已枚举 %1 个状态（访问 %2 节点 · %3 秒）",
                                      "Found %1 state(s) (%2 nodes · %3 s)")
                                     .arg(emitted)
                                     .arg(p.nodes)
@@ -422,19 +428,18 @@ void PatternEditorDialog::startSearch() {
                 if (worker_.joinable())
                     worker_.join();
                 setBusy(false);
-                QString summary;
+                UiText summary;
                 if (userCap > 0 && emitted >= userCap)
-                    summary = trUi("已达到结果上限（%1 个状态）。", "Reached max results (%1 states).").arg(emitted);
+                    summary = UiText("已达到结果上限（%1 个状态）。", "Reached max results (%1 states).").arg(emitted);
                 else if (report.stop == TemplateSearchStop::Exhausted)
-                    summary = trUi("枚举完成：共 %1 个状态。", "Completed: %1 state(s).").arg(emitted);
+                    summary = UiText("枚举完成：共 %1 个状态。", "Completed: %1 state(s).").arg(emitted);
                 else if (report.stop == TemplateSearchStop::Cancelled)
-                    summary = trUi("已停止：共添加 %1 个状态。", "Stopped: %1 state(s) added.").arg(emitted);
+                    summary = UiText("已停止：共添加 %1 个状态。", "Stopped: %1 state(s) added.").arg(emitted);
                 else if (!report.message.empty())
-                    summary = QString::fromUtf8(report.message.data(),
-                                                static_cast<qsizetype>(report.message.size()));
+                    summary = errorText(report.message);
                 else
-                    summary = trUi("搜索结束：共 %1 个状态。", "Finished: %1 state(s).").arg(emitted);
-                statusLabel_->setText(summary);
+                    summary = UiText("搜索结束：共 %1 个状态。", "Finished: %1 state(s).").arg(emitted);
+                setStatus(summary);
                 if (closePending_) {
                     closePending_ = false;
                     close();

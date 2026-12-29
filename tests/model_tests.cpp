@@ -76,6 +76,8 @@ void notation_and_costs() {
     require(format_moves(parse_moves("U2 r x'"),true)=="[U2] r x'","Initial U must receive brackets without changes");
     require(format_moves(parse_moves("Rw2 (R U)2 [U']"))=="r2 R U R U U'","Parser failed wide aliases, groups or brackets");
     require(format_moves(parse_moves("(R U)'"))=="U' R'","Grouped inverse failed");
+    std::string empty_groups; for(int i=0;i<200000;++i) empty_groups+="()99999";
+    require(parse_moves(empty_groups+"R")==parse_moves("R"),"Repeated empty groups must be ignored without delay");
     require(format_moves(parse_moves("(R U)'2"))=="U' R' U' R'","Prime-before-repeat grouped inverse failed");
     require(parse_moves("RUR'U'")==parse_moves("R U R' U'"),"Spaceless formula must match spaced formula");
     require(parse_moves("rUR'U'r'FRF'")==parse_moves("r U R' U' r' F R F'"),"Spaceless wide formula failed");

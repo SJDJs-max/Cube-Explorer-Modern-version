@@ -364,9 +364,10 @@ class XCrossDialog final : public QDialog {
     }
 
   public:
-    XCrossDialog(const CubeState &editorCube, const std::array<QColor, 7> &colors, double scale,
+    // Without an editor cube only a typed scramble can be solved.
+    XCrossDialog(const std::optional<CubeState> &editorCube, const std::array<QColor, 7> &colors, double scale,
                  QWidget *parent = nullptr)
-        : QDialog(parent), colors_(colors), editorCube_(editorCube), scale_(scale) {
+        : QDialog(parent), colors_(colors), editorCube_(editorCube.value_or(CubeState{})), scale_(scale) {
         setWindowTitle(trUi("Cross 快速求解", "Cross Quick Solver"));
         setMinimumWidth(qRound(465 * scale));
         auto *layout = new QVBoxLayout(this);
@@ -468,6 +469,12 @@ class XCrossDialog final : public QDialog {
         sourceLayout->addWidget(useEditor_);
         sourceLayout->addWidget(useScramble_);
         sourceLayout->addWidget(scrambleInput_);
+        if (!editorCube) {
+            useEditor_->setText(trUi("当前编辑器中的魔方不完整，不能用于 Cross 求解",
+                                     "The current editor cube is incomplete and cannot be used"));
+            useEditor_->setEnabled(false);
+            useScramble_->setChecked(true);
+        }
         layout->addWidget(sourceGroup);
 
         // 4. Actions

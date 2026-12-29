@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 import sys
 import unittest
@@ -17,6 +18,22 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         await self.bridge.close()
+
+    async def test_request_byte_limit_preserves_session(self):
+        # The engine counts UTF-8 bytes excluding the newline. Include the
+        # transport envelope and a multibyte character exactly at the boundary.
+        base = {"id": "mcp-1", "op": "echo", "value": 42, "padding": "魔"}
+        size = len(json.dumps(base, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        padding = "魔" + "a" * (8 * 1024 * 1024 - size)
+        ok = await self.bridge.request("echo", value=42, padding=padding)
+        self.assertEqual(ok["result"]["echo"], 42)
+        process = self.bridge._process
+        rejected = await self.bridge.request("echo", value=42, padding=padding + "x")
+        self.assertFalse(rejected["ok"])
+        self.assertEqual(rejected["error"]["code"], "invalid_request")
+        self.assertEqual((await self.bridge.request("echo", value=43))["result"]["echo"], 43)
+        self.assertIs(process, self.bridge._process)
+        self.assertFalse(self.bridge._pending)
 
     async def test_concurrent_responses_are_correlated(self):
         replies = await asyncio.gather(*(self.bridge.request("echo", value=n, delay=(40-n)*0.001) for n in range(40)))
@@ -39,6 +56,19 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         self.bridge.request_timeout = 2
         second = await self.bridge.request("echo", value="second", delay=0.15)
         self.assertEqual(second["result"]["echo"], "second")
+
+    async def test_timeout_covers_a_full_input_pipe(self):
+        self.bridge.request_timeout = 0.3
+        stalled = asyncio.create_task(self.bridge.request("stall", seconds=1.5))
+        await asyncio.sleep(0.1)
+        started = asyncio.get_running_loop().time()
+        with self.assertRaisesRegex(EngineUnavailable, "outcome may be unknown"):
+            await self.bridge.request("echo", value=1, padding="a" * (4 * 1024 * 1024))
+        self.assertLess(asyncio.get_running_loop().time() - started, 1)
+        with self.assertRaises(EngineUnavailable):
+            await stalled
+        self.bridge.request_timeout = 5
+        self.assertEqual((await self.bridge.request("echo", value=2))["result"]["echo"], 2)
 
     async def test_process_exit_fails_pending_and_never_restarts(self):
         with self.assertRaisesRegex(EngineUnavailable, "exited"):

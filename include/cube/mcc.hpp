@@ -26,6 +26,7 @@ struct MccParams {
 // structured moves without altering the moves or search turn counts.
 // When ignore_pre_auf is true, a leading U (or D/d followed by U) is excluded
 // from MCC scoring only, matching the user's MCC tool convention.
+// Returns -1 (never a valid score) if the simulation cannot get past a move.
 [[nodiscard]] double compute_mcc(std::span<const Move> moves,
                                  const MccParams& params = {},
                                  bool ignore_pre_auf = false) noexcept;

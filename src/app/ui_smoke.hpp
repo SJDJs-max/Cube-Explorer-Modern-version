@@ -1,5 +1,384 @@
 #pragma once
 #include "main_window.hpp"
+#include <QTcpSocket>
+
+// Functions of the original program added after the first migration: symmetry
+// editor, turn metrics, oriented centers, web server and saved settings.
+template <class Check, class Shot> void checkOriginalFeatures(MainWindow &window, Check check, Shot shot) {
+    const auto waitFor = [](const std::function<bool()> &done, int milliseconds = 30000) {
+        QElapsedTimer clock;
+        clock.start();
+        while (!done() && clock.elapsed() < milliseconds)
+            QCoreApplication::processEvents(QEventLoop::AllEvents | QEventLoop::WaitForMoreEvents, 20);
+        return done();
+    };
+    // Answers the next modal question or warning.
+    const auto dismiss = [&window](QMessageBox::StandardButton button) {
+        QTimer::singleShot(60, &window, [button] {
+            if (auto *box = qobject_cast<QMessageBox *>(QApplication::activeModalWidget()))
+                if (auto *answer = box->button(button))
+                    answer->click();
+        });
+    };
+    const auto action = [&window, check](const char *name) {
+        auto *found = window.findChild<QAction *>(name);
+        check(found != nullptr, name);
+        return found;
+    };
+    const auto idle = [&window] {
+        return std::none_of(window.rows().begin(), window.rows().end(), [](auto *row) { return row->busy(); });
+    };
+    const auto clear = [&window] { window.discardRows(); };
+    const QTemporaryDir files;
+
+    // ---- Symmetry editor ----
+    clear();
+    action("symmetryEditorMenuAction")->trigger();
+    auto *editor = window.symmetryEditor();
+    check(editor && editor->isVisible(), "Symmetry editor did not open");
+    check(!editor->findChild<QToolButton *>("symmetry13")->icon().pixmap(37).isNull(), "Symmetry pictures are missing");
+    auto *types = editor->findChild<QComboBox *>("symmetryType");
+    check(types->count() == 33, "Symmetry editor must offer the 33 original types");
+    types->setCurrentIndex(0);
+    Q_EMIT types->activated(0);
+    check(editor->constraint().symmetries == (std::uint64_t{1} << 48) - 1, "Type Oh must select every symmetry");
+    for (int n = 3; n <= 6; ++n)
+        editor->findChild<QCheckBox *>(QString("symmetryColors%1").arg(n))->setChecked(true);
+    shot("-symmetry-editor", editor);
+    auto *start = editor->findChild<QPushButton *>("symmetryStart");
+    start->click();
+    check(waitFor([&] { return !editor->busy(); }), "Symmetry search did not finish");
+    check(waitFor([&] { return window.rows().size() == 4; }), "Exactly four cubes have full cube symmetry");
+    for (auto *row : window.rows())
+        check(symmetry_mask(completeCube(row->input()).cubies) == (std::uint64_t{1} << 48) - 1, "Listed cube lacks the symmetry");
+    editor->findChild<QPushButton *>("symmetryClear")->click();
+    check(editor->constraint() == SymmetryConstraint{}, "Clear must remove all symmetries");
+    editor->findChild<QToolButton *>("symmetry2")->click();
+    check(editor->constraint().symmetries == 85, "A quarter rotation implies its powers");
+    editor->findChild<QToolButton *>("symmetry2")->click();
+    check(editor->constraint() == SymmetryConstraint{}, "An implied symmetry cannot be removed alone");
+    auto *subgroups = editor->findChild<QComboBox *>("antisymmetrySubgroup");
+    types->setCurrentIndex(7);
+    Q_EMIT types->activated(7);
+    check(subgroups->count() == 8, "D4h has seven subgroups of index two");
+    subgroups->setCurrentIndex(1);
+    Q_EMIT subgroups->activated(1);
+    check(editor->constraint().symmetries == 21845 && editor->constraint().antisymmetries == (65535 & ~21845),
+          "Antisymmetry must be the rest of the group");
+    editor->close();
+
+    // ---- Turn metrics ----
+    clear();
+    auto *slices = action("sliceMovesAction"), *quarters = action("quarterTurnsAction");
+    auto *row = window.addOrdinary(pattern_from_cube(cube::apply(CubeState{}, parse_moves("R L' F"))), false);
+    dismiss(QMessageBox::Ok);
+    slices->trigger();
+    check(window.metric() == TurnMetric::Face && !slices->isChecked(), "Metric changed although the main window has cubes");
+    clear();
+    slices->trigger();
+    check(window.metric() == TurnMetric::FaceSlice, "Slice moves were not enabled");
+    row = window.addOrdinary(pattern_from_cube(cube::apply(CubeState{}, parse_moves("R L' F"))), false);
+    row->setOptimal(true);
+    row->findChild<QToolButton *>("resultRun")->click();
+    check(waitFor([&] { return idle() && row->result(); }), "Slice-turn optimal search did not finish");
+    check(row->result()->turns == 2 && row->result()->optimalityProven && row->lengthText(*row->result()) == "(2s*)",
+          "R L' F takes two moves with slices");
+    row->conjugateInput(17);
+    row->invertInput();
+    check(row->result()->turns == 2, "Transforming a slice solution changed its length");
+    for (int i = 0; i < 2; ++i) {
+        row->findChild<QToolButton *>("resultDirection")->click();
+        check(row->result().has_value(), "Slice generator failed its replay");
+    }
+    const auto slicePath = files.filePath("slices.cex");
+    window.savePath(slicePath);
+    const auto textPath = files.filePath("slices.txt");
+    window.savePath(textPath, true);
+    {
+        QFile text(textPath);
+        check(text.open(QIODevice::ReadOnly) && text.readAll().contains("(2s*)"), "Saved text lost the metric");
+    }
+    clear();
+    slices->trigger();
+    quarters->trigger();
+    check(window.metric() == TurnMetric::Quarter, "Quarter-turn metric was not enabled");
+    row = window.addOrdinary(pattern_from_cube(cube::apply(CubeState{}, parse_moves("R2 U"))), false);
+    row->setOptimal(true);
+    row->findChild<QToolButton *>("resultRun")->click();
+    check(waitFor([&] { return idle() && row->result(); }) && row->result()->turns == 3, "R2 U takes three quarter turns");
+    clear();
+    quarters->trigger();
+    check(window.metric() == TurnMetric::Face, "Metric did not return to face turns");
+    window.loadPath(slicePath);
+    check(window.metric() == TurnMetric::FaceSlice && window.rows().size() == 1 && window.rows()[0]->result() &&
+              window.rows()[0]->result()->turns == 2,
+          "Workspace did not restore its metric");
+    window.loadPath(textPath);
+    check(window.rows().size() == 1 && window.rows()[0]->result()->turns == 2, "Slice maneuver text did not load");
+    clear();
+    slices->trigger();
+
+    // ---- A maneuver that ends in another holding ----
+    {
+        QFile text(files.filePath("turned.txt"));
+        check(text.open(QIODevice::WriteOnly) && text.write("x R U r (3f)   //turned\r\n") > 0, "Test file");
+    }
+    window.loadPath(files.filePath("turned.txt"));
+    row = window.rows().at(0);
+    for (int i = 0; i < 2; ++i) {
+        row->findChild<QToolButton *>("resultDirection")->click();
+        check(row->result().has_value(), "Turned maneuver cannot be shown in both directions");
+    }
+    row->invertInput();
+    check(row->result().has_value(), "Turned maneuver cannot be inverted");
+    for (std::uint8_t frame = 0; frame < 24; ++frame) {
+        clear();
+        CubeState held;
+        held.frame = frame;
+        const auto input = pattern_from_cube(cube::apply(held, parse_moves("R U")));
+        row = window.addOrdinary(input, false);
+        bool refused = false;
+        try {
+            window.savePath(files.filePath("held.txt"), true);
+        } catch (const std::invalid_argument &) {
+            refused = true;
+        }
+        check(refused == (frame != 0), "Facelet text must refuse a holding it cannot keep");
+        row->findChild<QToolButton *>("resultRun")->click();
+        check(waitFor([&] { return idle() && row->result(); }), "Turned cube was not solved");
+        window.savePath(files.filePath("held.txt"), true);
+        window.loadPath(files.filePath("held.txt"));
+        check(window.rows().size() == 1 && window.rows()[0]->input() == input, "Maneuver text lost the holding");
+    }
+
+    // ---- Looking for the next solution of a proved optimum ----
+    clear();
+    row = window.addOrdinary(pattern_from_cube(cube::apply(CubeState{}, parse_moves("R U2 F L2 D B' R2 F' D2 L U B2 R' F2"))), false);
+    auto *runButton = row->findChild<QToolButton *>("resultRun");
+    runButton->click();
+    check(waitFor([&] { return idle() && row->result(); }), "Two-phase solution missing");
+    row->setOptimal(true);
+    runButton->click();
+    check(waitFor([&] { return idle() && row->result(); }) && row->result()->optimalityProven, "Optimum missing");
+    const auto optimum = row->result()->moves;
+    for (int delay : {0, 5, 20}) { // stopped before, while and after the bounds are set up
+        row->start({}, {});
+        QTimer::singleShot(delay, row, [row] { row->stop(); });
+        check(waitFor(idle), "Stopped search did not end");
+        check(row->result() && row->result()->turns == static_cast<int>(optimum.size()),
+              "Stopping the search for the next solution lost the optimum");
+    }
+    clear();
+    row = window.addOrdinary(pattern_from_cube(cube::apply(CubeState{}, parse_moves("R U2 F"))), false);
+    row->setOptimal(true);
+    row->findChild<QToolButton *>("resultRun")->click();
+    check(waitFor([&] { return idle() && row->result(); }), "Optimum missing");
+    const auto stored = row->result()->moves;
+    window.savePath(files.filePath("next.cex"));
+    window.loadPath(files.filePath("next.cex"));
+    row = window.rows().at(0);
+    row->start({}, {});
+    check(waitFor(idle) && row->result() && row->result()->moves != stored,
+          "The next solution repeats the one from the file");
+
+    // ---- Maneuver files as other programs write them ----
+    const QString names = "R U (2f)   //魔方\r\nM2 (1s)   //x\r\n";
+    QByteArray utf16("\xFF\xFE", 2);
+    utf16 += QByteArray(reinterpret_cast<const char *>(names.utf16()), names.size() * 2);
+    for (const auto &bytes : {names.toUtf8(), "\xEF\xBB\xBF" + names.toUtf8(), utf16}) {
+        QFile text(files.filePath("foreign.txt"));
+        check(text.open(QIODevice::WriteOnly) && text.write(bytes) == bytes.size(), "Test file");
+        text.close();
+        window.loadPath(files.filePath("foreign.txt"));
+        check(window.rows().size() == 2 && window.rows()[0]->patternName() == "魔方", "Text encoding was not recognized");
+    }
+
+    // ---- A new cube while the formula window searches another one ----
+    const auto other = pattern_from_cube(cube::apply(CubeState{}, parse_moves("F R U R'")));
+    auto *searching = window.openFormula(pattern_from_cube(cube::apply(CubeState{}, parse_moves("R U F D L B2 R' U2"))), false);
+    searching->startSearch();
+    dismiss(QMessageBox::No);
+    check(window.openFormula(other, false) == nullptr && searching->busy(), "A running search was dropped without consent");
+    dismiss(QMessageBox::Yes);
+    auto *replaced = window.openFormula(other, false);
+    check(replaced && !replaced->busy() && replaced->shows(other, false), "The formula window kept the previous cube");
+    replaced->setKeepBottom(true);
+    check(replaced->request().require_d_on_d && replaced->request().pre_rotation == PatternPreRotation::None,
+          "Cross must keep its color at the bottom without a pre-rotation too");
+    replaced->close();
+
+    // ---- A solved cube in maneuver text ----
+    clear();
+    row = window.addOrdinary(pattern_from_cube(CubeState{}), false);
+    row->findChild<QToolButton *>("resultRun")->click();
+    check(waitFor([&] { return idle() && row->result(); }), "Solved cube has no solution");
+    window.savePath(files.filePath("solved.txt"), true);
+    window.loadPath(files.filePath("solved.txt"));
+    check(window.rows().size() == 1 && window.rows()[0]->result(), "Maneuver text lost a solved cube");
+
+    // ---- Oriented centers ----
+    clear();
+    const auto twisted = cube::apply(CubeState{}, parse_moves("R U2 F' D L2 B U' R2"));
+    row = window.addOrdinary(pattern_from_cube(twisted, true), false);
+    row->findChild<QToolButton *>("resultRun")->click();
+    check(waitFor([&] { return idle() && row->result(); }), "Cube with oriented centers was not solved");
+    check(is_solved(cube::apply(twisted, row->result()->moves), true), "Solution leaves centers twisted");
+    row->conjugateInput(1);
+    check(row->result().has_value(), "Reflected cube with centers lost its solution");
+    const auto centerPath = files.filePath("centers.cex");
+    window.savePath(centerPath);
+    window.loadPath(centerPath);
+    check(window.rows().size() == 1 && centersOriented(window.rows()[0]->input()) && !window.rows()[0]->isFormula() &&
+              window.rows()[0]->result(),
+          "Workspace lost the oriented centers");
+
+    // ---- Web server ----
+    clear();
+    quint16 port = 0;
+    {
+        QTcpServer probe;
+        check(probe.listen(QHostAddress::LocalHost), "No free port");
+        port = probe.serverPort();
+    }
+    check(window.enableWebServer(port), "Web server did not start");
+    const auto request = [&](const QByteArray &target, const QByteArray &headers = {}) {
+        QTcpSocket client;
+        client.connectToHost(QHostAddress::LocalHost, port);
+        QByteArray answer;
+        check(waitFor([&] { return client.state() == QAbstractSocket::ConnectedState; }), "Cannot connect to the web server");
+        client.write("GET " + target + " HTTP/1.1\r\nHost: localhost\r\n" + headers + "\r\n");
+        check(waitFor([&] {
+                  answer += client.readAll();
+                  return client.state() == QAbstractSocket::UnconnectedState;
+              }),
+              "Web server did not answer");
+        answer += client.readAll();
+        const auto from = answer.indexOf("<BODY>") + 6;
+        return answer.mid(from, answer.indexOf("</BODY>") - from).trimmed();
+    };
+    check(request("/?getLast") == "Buffer is empty!", "Empty main window must be reported");
+    const auto scrambled = cube::apply(CubeState{}, parse_moves("F R U' B2 L D"));
+    const auto facelets = QByteArray::fromStdString(format_facelets(to_facelets(scrambled)));
+    const auto answer = request("/?" + facelets.toLower());
+    check(!answer.isEmpty() && is_solved(cube::apply(scrambled, parse_moves(answer.toStdString()))),
+          "The address did not return a solving maneuver");
+    check(window.rows().size() == 1 && window.rawFacelets() == facelets.toStdString(), "The cube must appear in the program");
+    check(request("/?getLast") == answer, "getLast must repeat the maneuver");
+    check(request("/?UUU").contains("cannot be solved"), "Incomplete cube was accepted");
+    check(request("/").contains("invalid request") && request("/?scanU").contains("not available"), "Wrong answer to other requests");
+    check(request("/?clear", "Sec-Fetch-Site: cross-site\r\n").contains("forbidden") && window.rows().size() == 1,
+          "Another web site could empty the main window");
+    QMenu open(&window);
+    open.addAction("row menu");
+    open.popup(window.pos());
+    check(request("/?clear", "Sec-Fetch-Site: none\r\n").contains("busy") && window.rows().size() == 1,
+          "clear deleted the row of an open menu");
+    open.close();
+    check(request("/?clear", "Sec-Fetch-Site: none\r\n") == "Done!" && window.rows().empty(), "clear did not empty the main window");
+    window.disableWebServer();
+
+    // ---- Every menu entry, in both languages ----
+    int triggered = 0, dialogs = 0;
+    QTimer closer;
+    const auto chinese = [](QWidget *root) {
+        static const QRegularExpression han("[\\x{4e00}-\\x{9fff}]");
+        QStringList found;
+        auto widgets = root->findChildren<QWidget *>();
+        widgets.prepend(root);
+        for (auto *widget : widgets) {
+            QStringList texts{widget->toolTip(), widget->windowTitle()};
+            for (const char *name : {"text", "title", "placeholderText", "plainText", "specialValueText"})
+                texts << widget->property(name).toString();
+            if (auto *box = qobject_cast<QComboBox *>(widget))
+                for (int i = 0; i < box->count(); ++i)
+                    texts << box->itemText(i);
+            for (const auto &text : texts)
+                // The language switch names the other language on purpose.
+                if (text.contains(han) && widget->objectName() != "langToggle" && widget->objectName() != "formulaCopyToast" && !text.contains("云起Arrebol"))
+                    found << text.left(60);
+        }
+        return found;
+    };
+    QStringList untranslated;
+    QObject::connect(&closer, &QTimer::timeout, &window, [&] {
+        if (auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget())) {
+            ++dialogs;
+            if (window.english())
+                untranslated << chinese(dialog);
+            dialog->reject();
+        }
+    });
+    closer.start(30);
+    // These leave the program: exit, printers, the browser and other editors.
+    const QStringList outside = {"退出", "打印设置", "打印全部魔方", "打印选中魔方", "使用说明", "MCP 接口配置"};
+    for (const bool english : {false, true}) {
+        window.setEnglish(false);
+        std::vector<QMenu *> menus;
+        for (auto *top : window.menuBar()->actions())
+            menus.push_back(top->menu());
+        for (std::size_t i = 0; i < menus.size(); ++i) {
+            for (auto *entry : menus[i]->actions()) {
+                if (entry->menu()) {
+                    if (std::find(menus.begin(), menus.end(), entry->menu()) == menus.end())
+                        menus.push_back(entry->menu());
+                    continue;
+                }
+                const auto name = entry->text();
+                if (entry->isSeparator() || std::any_of(outside.begin(), outside.end(), [&](const QString &o) { return name.startsWith(o); }))
+                    continue;
+                window.discardRows();
+                auto *selected = window.addOrdinary(pattern_from_cube(cube::apply(CubeState{}, parse_moves("R U"))), false);
+                selected->setSelected(true);
+                window.setEnglish(english);
+                Q_EMIT menus[i]->aboutToShow();
+                check(!entry->text().isEmpty(), "Menu entry without text");
+                const bool toggles = entry->isCheckable();
+                entry->trigger();
+                QCoreApplication::processEvents();
+                if (toggles && entry->isEnabled())
+                    entry->trigger();
+                if (english)
+                    for (auto *top : QApplication::topLevelWidgets())
+                        if (top->isVisible())
+                            untranslated << chinese(top);
+                window.setEnglish(false);
+                ++triggered;
+            }
+        }
+    }
+    closer.stop();
+    for (auto *open : window.findChildren<QDialog *>())
+        open->close();
+    check(triggered >= 90 && dialogs >= 20, "Menu walk did not reach the menus");
+    // Texts produced by searches must follow a later change of language too.
+    window.discardRows();
+    row = window.addOrdinary(pattern_from_cube(cube::apply(CubeState{}, parse_moves("R U F"))), false);
+    row->setOptimal(true);
+    row->findChild<QToolButton *>("resultRun")->click();
+    check(waitFor([&] { return idle() && row->result(); }), "Search for the language check did not finish");
+    auto *panel = window.openFormula(pattern_from_cube(cube::apply(CubeState{}, parse_moves("R U"))), false);
+    panel->smokeConfigure(pattern_from_cube(cube::apply(CubeState{}, parse_moves("R U"))), 3);
+    panel->findChild<QPushButton *>("formulaStart")->click();
+    check(waitFor([&] { return !panel->busy(); }), "Formula search for the language check did not finish");
+    auto *output = panel->findChild<QPlainTextEdit *>("formulaOutput");
+    const auto before = output->toPlainText();
+    window.setEnglish(true);
+    check(output->toPlainText().contains("Searching depth 2") && output->toPlainText().contains("Computation finished"),
+          "Formula output did not follow the language");
+    untranslated << chinese(&window) << chinese(panel);
+    untranslated.removeDuplicates();
+    check(untranslated.isEmpty(), ("Chinese text in the English interface: " + untranslated.join(" | ")).toUtf8().constData());
+    window.setEnglish(false);
+    check(output->toPlainText() == before, "Formula output changed after switching the language back");
+    panel->close();
+    waitFor(idle, 5000);
+    window.discardRows();
+    window.setView(0);
+    window.setDark(false);
+    check(window.metric() == TurnMetric::Face && window.leftVisible(), "Menu walk left another state");
+    window.restore(pattern_from_cube(CubeState{}));
+    window.addOrdinary(pattern_from_cube(CubeState{}), false);
+}
 
 inline void runUiSmoke(MainWindow &window, QApplication &app, const QString &screenshot, const QString &log) {
     auto checks = std::make_shared<int>(0);
@@ -241,6 +620,8 @@ inline void runUiSmoke(MainWindow &window, QApplication &app, const QString &scr
         langBtn->click();
         check(window.english() && window.findChild<QPushButton *>("solveCurrent")->text() == "Solve Cube",
               "English UI toggle did not update labels");
+        check(!window.statusBar()->currentMessage().contains(QRegularExpression("[\\x{4e00}-\\x{9fff}]")),
+              "Status bar stayed Chinese");
         shot("-initial-en-day");
         langBtn->click();
         check(!window.english() && window.findChild<QPushButton *>("solveCurrent")->text() == "求解当前情况",
@@ -363,6 +744,10 @@ inline void runUiSmoke(MainWindow &window, QApplication &app, const QString &scr
             const auto greenXXXC = buildXCrossPattern(scr, 2, 1 | 2 | 4); // Green bottom + 3 slots (XXXC)
             check(greenXXXC.rotationText == "x'" && static_cast<bool>(validate_pattern(greenXXXC.pattern)),
                   "Green-bottom XXXCross pattern invalid");
+            XCrossDialog typedOnly(std::nullopt, window.canvas()->colors(), 1.0, &window);
+            const auto sources = typedOnly.findChildren<QRadioButton *>();
+            check(sources.size() == 2 && !sources[0]->isEnabled() && !sources[0]->isChecked() && sources[1]->isChecked(),
+                  "An incomplete editor cube must not be offered to the Cross solver");
             XCrossDialog xcDialog(scr, window.canvas()->colors(), 1.0, &window);
             xcDialog.show();
             QCoreApplication::processEvents();
@@ -847,7 +1232,7 @@ inline void runUiSmoke(MainWindow &window, QApplication &app, const QString &scr
                             }();
                             check(symInfoAction != nullptr, "Add Symmetry Info action missing");
                             symInfoAction->trigger();
-                            check(asymRow->patternName().contains("[S"),
+                            check(asymRow->patternName().contains("C1"),
                                   "Add Symmetry Info did not annotate pattern name");
                             auto *invAction = window.findChild<QAction *>("addAllInversesAction");
                             check(invAction != nullptr, "Add All Nonisomorphic Inverses action missing");
@@ -864,6 +1249,7 @@ inline void runUiSmoke(MainWindow &window, QApplication &app, const QString &scr
                             check(window.rows().size() > preInvCount + 1,
                                   "Expand First Cube did not add symmetric conjugates");
                         }
+                        checkOriginalFeatures(window, check, shot);
                         // Open Pattern Editor dialog and close cleanly.
                         {
                             auto *patAction = window.findChild<QAction *>("patternEditorMenuAction");
